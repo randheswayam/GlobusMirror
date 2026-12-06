@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">GlobusMirror</string>
+    <string name="accessibility_service_description">Allows GlobusMirror PC KeyMapper to inject keyboard and mouse touch gestures wirelessly without root.</string>
+</resources>

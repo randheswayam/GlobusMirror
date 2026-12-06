@@ -1,0 +1,98 @@
+name: Build & Release GlobusMirror
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    env:
+      KEYSTORE_B64: ${{ secrets.AIRMIRROR_KEYSTORE_BASE64 }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Make gradlew executable
+        run: chmod +x gradlew
+      - name: Unit tests & debug APK
+        run: ./gradlew testDebugUnitTest assembleDebug
+      - name: Signed release APK (tags only, when signing secrets exist)
+        if: startsWith(github.ref, 'refs/tags/v') && env.KEYSTORE_B64 != ''
+        env:
+          AIRMIRROR_KEYSTORE_PASSWORD: ${{ secrets.AIRMIRROR_KEYSTORE_PASSWORD }}
+          AIRMIRROR_KEY_ALIAS: ${{ secrets.AIRMIRROR_KEY_ALIAS }}
+          AIRMIRROR_KEY_PASSWORD: ${{ secrets.AIRMIRROR_KEY_PASSWORD }}
+        run: |
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          export AIRMIRROR_KEYSTORE_PATH="$RUNNER_TEMP/release.jks"
+          ./gradlew assembleRelease
+          cp app/build/outputs/apk/release/app-release.apk GlobusMirror.apk
+      - name: Use debug APK when no signing key
+        if: hashFiles('GlobusMirror.apk') == ''
+        run: cp app/build/outputs/apk/debug/app-debug.apk GlobusMirror.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GlobusMirror-Android-APK
+          path: GlobusMirror.apk
+
+  build-windows-exe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dependencies & PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r pc-receiver/requirements.txt pyinstaller
+      - name: Syntax check
+        run: python -m py_compile pc-receiver/airmirror_receiver.py pc-receiver/keymapper.py pc-receiver/side_menu.py
+      - name: Receiver tests (keymapper, coordinate mapping, streaming)
+        env:
+          SDL_VIDEODRIVER: dummy
+          SDL_AUDIODRIVER: dummy
+        run: python -m unittest discover -s pc-receiver/tests -v
+      - name: Build GlobusMirror.exe
+        working-directory: pc-receiver
+        run: |
+          pyinstaller --noconfirm --onefile --windowed --name GlobusMirror --collect-all av --collect-all sounddevice --hidden-import zeroconf._utils.ipaddress airmirror_receiver.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GlobusMirror-Windows-EXE
+          path: pc-receiver/dist/GlobusMirror.exe
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [ build-android, build-windows-exe ]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: cd dist && sha256sum GlobusMirror.apk GlobusMirror.exe > SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/GlobusMirror.apk
+            dist/GlobusMirror.exe
+            dist/SHA256SUMS.txt
+            LICENSE
+            NOTICE
+            THIRD_PARTY_NOTICES.md

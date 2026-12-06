@@ -1,0 +1,48 @@
+*.iml
+.gradle
+/local.properties
+/.idea/caches
+/.idea/libraries
+/.idea/modules.xml
+/.idea/workspace.xml
+/.idea/navEditor.xml
+/.idea/assetWizardSettings.xml
+.DS_Store
+/build
+/captures
+.externalNativeBuild
+.cxx
+local.properties
+
+# Android signing keys & secrets (never commit)
+*.jks
+*.keystore
+keystore.properties
+
+# Python PC Receiver build/env artifacts
+pc-receiver/.venv/
+pc-receiver/build/
+pc-receiver/dist/
+pc-receiver/__pycache__/
+pc-receiver/*.spec
+pc-receiver/*.log
+*.pyc
+
+# Local pairing data
+.airmirror/
+paired_devices.json
+
+# Kotlin / IDE local state
+.kotlin/
+/.idea/deploymentTargetSelector.xml
+/.idea/deviceManager.xml
+
+# Troubleshooting logs
+*.log
+
+# Tester packages
+/release/
+
+# Release archives and slide decks (not source code)
+*.zip
+*.pptx
