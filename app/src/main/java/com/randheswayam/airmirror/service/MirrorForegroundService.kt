@@ -485,6 +485,7 @@ class MirrorForegroundService : Service() {
         activeConfig = config
         currentWidth = width
         currentHeight = height
+        Log.i(TAG, "Starting capture ${width}x$height @ ${targetFps}fps, dpi=$densityDpi, usb=$useUsb")
         rememberTransport(targetHost, useUsb, videoPort, audioPort)
 
         val vSender = buildMediaSender(targetHost, videoPort, AirMirrorProtocol.STREAM_VIDEO, useUsb)
@@ -771,7 +772,8 @@ class MirrorForegroundService : Service() {
         if (!forceRestart && newW == currentWidth && newH == currentHeight) return
         val vd = virtualDisplay ?: return
 
-        Log.i(TAG, "Reconfiguring video: ${currentWidth}x$currentHeight -> ${newW}x$newH @ ${cfg.fps}fps (${cfg.bitrateMbps}Mbps)")
+        val rot = (getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).getDisplay(Display.DEFAULT_DISPLAY)?.rotation
+        Log.i(TAG, "Reconfiguring video: ${currentWidth}x$currentHeight -> ${newW}x$newH @ ${cfg.fps}fps (${cfg.bitrateMbps}Mbps), display rotation=$rot")
         currentWidth = newW
         currentHeight = newH
         serviceScope.launch {
@@ -780,8 +782,13 @@ class MirrorForegroundService : Service() {
                 val oldEncoder = videoEncoder
                 val newEncoder = createAndStartEncoder(newW, newH, targetFps, cfg)
                 videoEncoder = newEncoder
+                // Detach, resize, re-attach: some ROMs (e.g. vivo OriginOS) keep the old portrait
+                // layout if the display is resized while a surface is attached, which squashes a
+                // landscape game into a thin strip on the PC.
+                vd.surface = null
                 vd.resize(newW, newH, densityDpi)
                 vd.surface = if (privacyActive) null else newEncoder.inputSurface
+                newEncoder.requestKeyFrame()
                 oldEncoder?.stop()
 
                 controlOut?.let { out ->

@@ -721,6 +721,8 @@ class LowLatencyDecoder:
 
 def _frame_to_rgb(state: ReceiverState, frame: "av.VideoFrame") -> np.ndarray:
     fw, fh = frame.width, frame.height
+    if state.source_size != (fw, fh):
+        print(f"[Video] Decoded picture is now {fw}x{fh} (phone announced {state.stream_width}x{state.stream_height})")
     state.source_size = (fw, fh)
     box = state.decode_box
     if box:
