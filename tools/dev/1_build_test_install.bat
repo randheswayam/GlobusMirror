@@ -16,4 +16,7 @@ if errorlevel 1 (
 )
 echo BUILD_RESULT=OK >> "%LOGS%\build.log"
 echo Build and tests OK.
-call "%~dp05_install_only.bat"
+copy /y "app\build\outputs\apk\debug\app-debug.apk" "%~dp0GlobusMirror-debug.apk" >nul
+echo A copy for manual install is at tools\dev\GlobusMirror-debug.apk
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0install_tools.ps1"
+pause
