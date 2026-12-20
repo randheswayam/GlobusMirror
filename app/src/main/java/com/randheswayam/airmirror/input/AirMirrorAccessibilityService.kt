@@ -3,6 +3,7 @@
 
 package com.randheswayam.airmirror.input
 
+import com.randheswayam.airmirror.privacy.GameGuard
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.Context
@@ -46,10 +47,17 @@ class AirMirrorAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
+        GameGuard.init(this)
+        GameGuard.setDetecting(true)
         Log.i(TAG, "AirMirrorAccessibilityService connected")
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) = Unit
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event?.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            // Which app is in front: used by games-only privacy mode.
+            GameGuard.onWindowChanged(this, event.packageName?.toString(), event.className?.toString())
+        }
+    }
 
     override fun onInterrupt() {
         mainHandler.post { resetAll() }
@@ -57,6 +65,7 @@ class AirMirrorAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         if (instance === this) instance = null
+        GameGuard.setDetecting(false)
         mainHandler.post { resetAll() }
         super.onDestroy()
     }

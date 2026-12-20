@@ -38,6 +38,7 @@ import com.randheswayam.airmirror.model.DiscoveredPc
 import com.randheswayam.airmirror.model.MirrorConfig
 import com.randheswayam.airmirror.model.ResolutionPreset
 import com.randheswayam.airmirror.model.VideoCodec
+import com.randheswayam.airmirror.privacy.GameGuard
 import com.randheswayam.airmirror.protocol.AirMirrorProtocol
 import com.randheswayam.airmirror.streaming.AudioCaptureSender
 import com.randheswayam.airmirror.streaming.MediaSender
@@ -50,6 +51,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.DataInputStream
@@ -93,9 +96,16 @@ class MirrorForegroundService : Service() {
     private var lastDisplayRotation: Int = -1
     private var displayListener: DisplayManager.DisplayListener? = null
 
+    // Games-only privacy: while true the virtual display feeds nothing to the encoder,
+    // audio is not sent and PC input is ignored.
+    @Volatile private var privacyActive = false
+    private var privacyJob: Job? = null
+    @Volatile private var wifiHostsSnapshot: List<String> = emptyList()
+
     override fun onCreate() {
         super.onCreate()
         prefs = MirrorPreferences(this)
+        GameGuard.init(this)
         createNotificationChannel()
     }
 
@@ -296,6 +306,7 @@ class MirrorForegroundService : Service() {
                         channels = AudioCaptureSender.CHANNELS,
                     )
                     AirMirrorProtocol.writeTcpMessage(out, AirMirrorProtocol.MSG_STREAM_CONFIG, streamCfg)
+                    wifiHostsSnapshot = wifiHosts.toList()
 
                     if (!encodersStarted) {
                         startMediaPipeline(
@@ -321,6 +332,13 @@ class MirrorForegroundService : Service() {
                         videoEncoder?.requestKeyFrame()
                     }
 
+                    // Tell this (new) connection whether we're outside a game right now.
+                    AirMirrorProtocol.writeTcpMessage(
+                        out,
+                        AirMirrorProtocol.MSG_PRIVACY,
+                        AirMirrorProtocol.buildPrivacyPayload(privacyActive),
+                    )
+
                     attempt = 0
                     MirrorStateHolder.update {
                         it.copy(
@@ -329,6 +347,8 @@ class MirrorForegroundService : Service() {
                             pcHost = targetHost,
                             reconnectAttempt = 0,
                             errorMessage = null,
+                            transport = if (useUsb) "USB" else "Wi-Fi",
+                            wifiBackupReady = if (useUsb) it.wifiBackupReady else null,
                         )
                     }
                     updateNotification("Mirroring to $modeLabel (${curCfg.resolution.shortEdge}p$targetFps)")
@@ -475,13 +495,17 @@ class MirrorForegroundService : Service() {
         )
 
         registerOrientationListener()
+        startPrivacyWatcher()
 
         if (config.captureAudio && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             try {
                 val aPort = if (useUsb) videoPort else audioPort
                 val aSender = buildMediaSender(targetHost, aPort, AirMirrorProtocol.STREAM_AUDIO, useUsb)
                 audioSender = aSender
-                audioCaptureSender = AudioCaptureSender(projection) { audioSender }.apply { start() }
+                audioCaptureSender = AudioCaptureSender(projection) { audioSender }.apply {
+                    muted = privacyActive
+                    start()
+                }
             } catch (e: Exception) {
                 Log.w(TAG, "Audio capture unavailable: ${e.message}")
             }
@@ -519,7 +543,20 @@ class MirrorForegroundService : Service() {
                         closeControlSocket()
                         break
                     }
+                    // On USB, check every ~5 s that the PC is also reachable over Wi-Fi, so the
+                    // app can tell the player whether unplugging will keep the stream going.
+                    if (isUsb && tick % 10 == 1) {
+                        // Separate coroutine: a slow probe must never delay the pings.
+                        serviceScope.launch {
+                            val ready = isAnyWifiHostReachable(controlPort)
+                            MirrorStateHolder.update { it.copy(wifiBackupReady = ready) }
+                        }
+                    }
                 } catch (_: Exception) {
+                    // A ping could not be written: the cable was pulled or Wi-Fi dropped. Close
+                    // now so the read loop fails immediately and we switch transport at once
+                    // instead of waiting for the read timeout.
+                    closeControlSocket()
                     break
                 }
                 delay(HEARTBEAT_INTERVAL_MS)
@@ -537,6 +574,8 @@ class MirrorForegroundService : Service() {
                     }
                     AirMirrorProtocol.MSG_INPUT_EVENT -> {
                         val evt = AirMirrorProtocol.parseInputEvent(payload)
+                        // Never let the PC touch a non-game app (lifting a finger is still fine).
+                        if (privacyActive && evt.action != AirMirrorProtocol.INPUT_ACTION_UP) continue
                         AirMirrorAccessibilityService.instance?.dispatchTouch(
                             action = evt.action,
                             pointerId = evt.pointerId,
@@ -674,7 +713,10 @@ class MirrorForegroundService : Service() {
                     try {
                         val aPort = if (currentUseUsb) currentVideoPort else currentAudioPort
                         audioSender = buildMediaSender(host, aPort, AirMirrorProtocol.STREAM_AUDIO, currentUseUsb)
-                        audioCaptureSender = AudioCaptureSender(proj) { audioSender }.apply { start() }
+                        audioCaptureSender = AudioCaptureSender(proj) { audioSender }.apply {
+                            muted = privacyActive
+                            start()
+                        }
                     } catch (e: Exception) {
                         Log.w(TAG, "Live audio enable failed: ${e.message}")
                     }
@@ -706,7 +748,7 @@ class MirrorForegroundService : Service() {
                 val newEncoder = createAndStartEncoder(newW, newH, targetFps, cfg)
                 videoEncoder = newEncoder
                 vd.resize(newW, newH, densityDpi)
-                vd.surface = newEncoder.inputSurface
+                vd.surface = if (privacyActive) null else newEncoder.inputSurface
                 oldEncoder?.stop()
 
                 controlOut?.let { out ->
@@ -772,6 +814,63 @@ class MirrorForegroundService : Service() {
         return Triple(alignedW.coerceAtLeast(320), alignedH.coerceAtLeast(320), dm.densityDpi)
     }
 
+    /** Watches the foreground app and pauses / resumes the stream for games-only privacy. */
+    private fun startPrivacyWatcher() {
+        privacyJob?.cancel()
+        privacyJob = serviceScope.launch {
+            GameGuard.state
+                .map { Triple(it.isPrivate, it.foregroundLabel, it.foregroundPackage) }
+                .distinctUntilChanged()
+                .collect { (isPrivate, label, pkg) ->
+                    MirrorStateHolder.update {
+                        it.copy(
+                            privacyPaused = isPrivate,
+                            pausedAppLabel = if (isPrivate) label else null,
+                            pausedAppPackage = if (isPrivate) pkg else null,
+                        )
+                    }
+                    if (isPrivate != privacyActive) applyPrivacy(isPrivate)
+                }
+        }
+    }
+
+    private fun applyPrivacy(isPrivate: Boolean) {
+        privacyActive = isPrivate
+        Log.i(TAG, if (isPrivate) "Privacy: non-game app in front, pausing stream" else "Privacy: game in front, resuming")
+        mainHandler.post {
+            // Detaching the surface means the encoder gets no new pictures at all.
+            runCatching { virtualDisplay?.surface = if (isPrivate) null else videoEncoder?.inputSurface }
+            if (!isPrivate) videoEncoder?.requestKeyFrame()
+        }
+        audioCaptureSender?.muted = isPrivate
+        controlOut?.let { out ->
+            runCatching {
+                AirMirrorProtocol.writeTcpMessage(
+                    out,
+                    AirMirrorProtocol.MSG_PRIVACY,
+                    AirMirrorProtocol.buildPrivacyPayload(isPrivate),
+                )
+            }
+        }
+        updateNotification(if (isPrivate) "Paused for privacy: open a game to resume" else "Mirroring your game")
+    }
+
+    private fun isAnyWifiHostReachable(controlPort: Int): Boolean {
+        for (host in wifiHostsSnapshot) {
+            if (host == USB_HOST) continue
+            val ok = try {
+                Socket().use { s ->
+                    s.connect(InetSocketAddress(host, controlPort), 400)
+                    true
+                }
+            } catch (_: Exception) {
+                false
+            }
+            if (ok) return true
+        }
+        return false
+    }
+
     private fun closeControlSocket() {
         try {
             controlSocket?.close()
@@ -785,6 +884,8 @@ class MirrorForegroundService : Service() {
     fun stopMirroring() {
         sessionJob?.cancel()
         statsJob?.cancel()
+        privacyJob?.cancel()
+        privacyActive = false
         try {
             controlOut?.let { out ->
                 if (controlSocket?.isClosed == false) {
@@ -907,7 +1008,7 @@ class MirrorForegroundService : Service() {
         private const val TAG = "MirrorForegroundSvc"
         private const val USB_HOST = "127.0.0.1"
         private const val HEARTBEAT_INTERVAL_MS = 500L
-        private const val USB_READ_TIMEOUT_MS = 1_800
+        private const val USB_READ_TIMEOUT_MS = 1_500
         private const val WIFI_READ_TIMEOUT_MS = 5_500
         private const val CONNECT_TIMEOUT_MS = 1_500
         private const val CHANNEL_ID = "airmirror_stream"

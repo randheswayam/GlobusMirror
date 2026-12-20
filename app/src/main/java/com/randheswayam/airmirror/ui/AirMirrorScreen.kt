@@ -60,7 +60,20 @@ import com.randheswayam.airmirror.model.QualityPreset
 import com.randheswayam.airmirror.model.ResolutionPreset
 import com.randheswayam.airmirror.model.StreamStats
 import com.randheswayam.airmirror.model.VideoCodec
+import com.randheswayam.airmirror.privacy.GameGuard
 import com.randheswayam.airmirror.protocol.AirMirrorProtocol
+import com.randheswayam.airmirror.ui.theme.Live
+import com.randheswayam.airmirror.ui.theme.Warn
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.SportsEsports
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.AssistChipDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.ui.graphics.Color
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -76,6 +89,10 @@ fun AirMirrorScreen(
     pairedPcs: List<DiscoveredPc>,
     discoveredPcs: List<DiscoveredPc>,
     keyMapperEnabled: Boolean,
+    guard: GameGuard.State,
+    onToggleGamesOnly: (Boolean) -> Unit,
+    loadApps: suspend () -> List<GameGuard.AppEntry>,
+    onSetGame: (packageName: String, isGame: Boolean) -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
     onConfigChange: (MirrorConfig) -> Unit,
     onConnectPc: (pc: DiscoveredPc, pairingCode: String) -> Unit,
@@ -86,6 +103,7 @@ fun AirMirrorScreen(
 ) {
     var pairingTarget by remember { mutableStateOf<DiscoveredPc?>(null) }
     var showManualIpDialog by remember { mutableStateOf(false) }
+    var showGamesDialog by remember { mutableStateOf(false) }
 
     val isStreamingOrConnecting = stats.state != ConnectionState.DISCONNECTED &&
         stats.state != ConnectionState.ERROR &&
@@ -111,7 +129,7 @@ fun AirMirrorScreen(
                     fontWeight = FontWeight.Bold,
                 )
                 Text(
-                    text = "Offline Wi-Fi, Hotspot & Instant USB Screen Sender",
+                    text = "Low-latency game streaming to your PC",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -135,6 +153,15 @@ fun AirMirrorScreen(
         StatusCard(
             stats = stats,
             onStopMirroring = onStopMirroring,
+            onAllowPausedApp = { pkg -> onSetGame(pkg, true) },
+        )
+
+        GamesOnlyCard(
+            guard = guard,
+            accessibilityOn = keyMapperEnabled,
+            onToggle = onToggleGamesOnly,
+            onManage = { showGamesDialog = true },
+            onOpenAccessibilitySettings = onOpenAccessibilitySettings,
         )
 
         // Saved / Paired PCs
@@ -309,15 +336,15 @@ fun AirMirrorScreen(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "PC KeyMapper (Keyboard & Mouse)",
+                        text = "Keyboard, mouse & controller",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
                     )
                     Text(
                         text = if (keyMapperEnabled) {
-                            "Active — play Android games with PC keyboard & mouse"
+                            "On: play with your PC's keyboard, mouse or a controller (F7 on the PC)"
                         } else {
-                            "Enable Accessibility to control games from PC"
+                            "Turn on GlobusMirror in Accessibility to play from your PC"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = if (keyMapperEnabled) {
@@ -481,6 +508,13 @@ fun AirMirrorScreen(
         )
     }
 
+    if (showGamesDialog) {
+        ManageGamesDialog(
+            loadApps = loadApps,
+            onSetGame = onSetGame,
+            onDismiss = { showGamesDialog = false },
+        )
+    }
     if (showManualIpDialog) {
         ManualIpDialog(
             defaultPort = config.controlPort,
@@ -499,9 +533,11 @@ fun AirMirrorScreen(
 private fun StatusCard(
     stats: StreamStats,
     onStopMirroring: () -> Unit,
+    onAllowPausedApp: (String) -> Unit,
 ) {
     val containerColor = when (stats.state) {
-        ConnectionState.STREAMING -> MaterialTheme.colorScheme.primaryContainer
+        ConnectionState.STREAMING ->
+            if (stats.privacyPaused) MaterialTheme.colorScheme.surfaceVariant else MaterialTheme.colorScheme.primaryContainer
         ConnectionState.RECONNECTING, ConnectionState.CONNECTING -> MaterialTheme.colorScheme.secondaryContainer
         ConnectionState.ERROR, ConnectionState.PAIRING_REQUIRED -> MaterialTheme.colorScheme.errorContainer
         ConnectionState.DISCONNECTED -> MaterialTheme.colorScheme.surfaceVariant
@@ -519,7 +555,8 @@ private fun StatusCard(
                 ConnectionState.DISCONNECTED -> "Ready to Mirror"
                 ConnectionState.CONNECTING -> "Connecting to ${stats.pcName}…"
                 ConnectionState.PAIRING_REQUIRED -> "Pairing Required"
-                ConnectionState.STREAMING -> "Streaming to ${stats.pcName}"
+                ConnectionState.STREAMING ->
+                    if (stats.privacyPaused) "Paused for privacy" else "Live on ${stats.pcName}"
                 ConnectionState.RECONNECTING -> "Reconnecting (Attempt ${stats.reconnectAttempt})…"
                 ConnectionState.ERROR -> "Connection Error"
             }
@@ -530,11 +567,55 @@ private fun StatusCard(
                 fontWeight = FontWeight.Bold,
             )
 
-            if (stats.pcHost.isNotBlank()) {
-                Text(
-                    text = "Target: ${stats.pcHost}",
-                    style = MaterialTheme.typography.bodySmall,
-                )
+            if (stats.state == ConnectionState.STREAMING && stats.transport.isNotBlank()) {
+                val backupReady = stats.wifiBackupReady
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    AssistChip(
+                        onClick = {},
+                        label = { Text(stats.transport) },
+                        leadingIcon = {
+                            Icon(
+                                if (stats.transport == "USB") Icons.Default.Usb else Icons.Default.Wifi,
+                                contentDescription = null,
+                            )
+                        },
+                    )
+                    if (stats.transport == "USB" && backupReady != null) {
+                        AssistChip(
+                            onClick = {},
+                            label = { Text(if (backupReady) "Wi-Fi backup ready" else "No Wi-Fi backup") },
+                            colors = AssistChipDefaults.assistChipColors(
+                                labelColor = if (backupReady) Live else Warn,
+                            ),
+                        )
+                    }
+                }
+                if (stats.transport == "USB" && backupReady == false) {
+                    Text(
+                        text = "Unplugging the cable will stop the stream. Connect the phone to the same Wi-Fi " +
+                            "(or hotspot) as the PC to keep playing when the cable comes out.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Warn,
+                    )
+                }
+            }
+            if (stats.state == ConnectionState.STREAMING && stats.privacyPaused) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Default.Lock, contentDescription = null, tint = Warn)
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = "Your PC shows a black screen because ${stats.pausedAppLabel ?: "this app"} " +
+                            "is not a game. Open a game to resume.",
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                val pkg = stats.pausedAppPackage
+                if (pkg != null && pkg != "com.randheswayam.airmirror") {
+                    TextButton(onClick = { onAllowPausedApp(pkg) }) {
+                        Text("${stats.pausedAppLabel ?: pkg} is a game: allow it")
+                    }
+                }
             }
 
             if (stats.state == ConnectionState.STREAMING) {
@@ -543,7 +624,7 @@ private fun StatusCard(
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     StatBadge("FPS", "${stats.fps}")
-                    StatBadge("Bitrate", "${stats.bitrateKbps / 1000f} Mbps")
+                    StatBadge("Bitrate", "%.1f Mbps".format(stats.bitrateKbps / 1000f))
                     StatBadge("RTT", "${stats.latencyMs} ms")
                     StatBadge("Dropped", "${stats.droppedFrames}")
                 }
@@ -729,5 +810,121 @@ private fun ManualIpDialog(
                 Text("Cancel")
             }
         },
+    )
+}
+
+
+@Composable
+private fun GamesOnlyCard(
+    guard: GameGuard.State,
+    accessibilityOn: Boolean,
+    onToggle: (Boolean) -> Unit,
+    onManage: () -> Unit,
+    onOpenAccessibilitySettings: () -> Unit,
+) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(Icons.Default.SportsEsports, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                Spacer(Modifier.width(8.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Games-only privacy",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = "Leave your game and the PC goes black and silent. Chats, notifications and " +
+                            "other apps are never streamed.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(checked = guard.enabled, onCheckedChange = onToggle)
+            }
+            if (guard.enabled && !accessibilityOn) {
+                Text(
+                    text = "Needs GlobusMirror turned on in Accessibility to know when you leave a game. " +
+                        "Until then everything on screen is streamed.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Warn,
+                )
+                OutlinedButton(onClick = onOpenAccessibilitySettings) { Text("Turn on in Accessibility") }
+            } else if (guard.enabled && guard.foregroundLabel != null) {
+                Text(
+                    text = if (guard.foregroundIsGame) "Now streaming: ${guard.foregroundLabel}"
+                    else "Paused: ${guard.foregroundLabel} is not a game",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (guard.foregroundIsGame) Live else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (guard.enabled) {
+                TextButton(onClick = onManage) { Text("Manage games") }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ManageGamesDialog(
+    loadApps: suspend () -> List<GameGuard.AppEntry>,
+    onSetGame: (String, Boolean) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var apps by remember { mutableStateOf<List<GameGuard.AppEntry>?>(null) }
+    LaunchedEffect(Unit) { apps = loadApps() }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Games") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Ticked apps are streamed. Games are found automatically; tick any app the " +
+                        "detection missed, or untick one you don't want shown.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                HorizontalDivider()
+                val list = apps
+                if (list == null) {
+                    Text("Loading apps...")
+                } else {
+                    LazyColumn(modifier = Modifier.heightIn(max = 420.dp)) {
+                        items(list, key = { it.packageName }) { app ->
+                            var checked by remember(app.packageName) { mutableStateOf(app.isGame) }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Checkbox(
+                                    checked = checked,
+                                    onCheckedChange = {
+                                        checked = it
+                                        onSetGame(app.packageName, it)
+                                    },
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(app.label, style = MaterialTheme.typography.bodyMedium)
+                                    if (app.autoDetected) {
+                                        Text(
+                                            "Detected as a game",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = Color(0xFF6ED2FF),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Done") } },
     )
 }

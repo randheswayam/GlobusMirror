@@ -57,7 +57,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r pc-receiver/requirements.txt pyinstaller
       - name: Syntax check
-        run: python -m py_compile pc-receiver/airmirror_receiver.py pc-receiver/keymapper.py pc-receiver/side_menu.py
+        run: python -m py_compile pc-receiver/airmirror_receiver.py pc-receiver/keymapper.py pc-receiver/side_menu.py pc-receiver/controller.py
       - name: Receiver tests (keymapper, coordinate mapping, streaming)
         env:
           SDL_VIDEODRIVER: dummy

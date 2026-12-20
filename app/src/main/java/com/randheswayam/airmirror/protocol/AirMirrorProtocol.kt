@@ -26,6 +26,8 @@ object AirMirrorProtocol {
     const val MSG_INPUT_EVENT: Byte = 0x07
     const val MSG_REMOTE_SETTINGS: Byte = 0x08
     const val MSG_REQUEST_KEYFRAME: Byte = 0x09
+    /** Phone -> PC, 1 byte: 1 = a non-game app is in front (PC shows black, mutes, sends no input), 0 = game. */
+    const val MSG_PRIVACY: Byte = 0x0A
 
     // Input actions (PC -> Android)
     const val INPUT_ACTION_DOWN: Byte = 0
@@ -149,6 +151,10 @@ object AirMirrorProtocol {
         return ByteBuffer.allocate(20).order(ByteOrder.BIG_ENDIAN)
             .putLong(timestampMs).putLong(monotonicUs).putInt(lastRttMs.coerceAtLeast(0)).array()
     }
+
+    fun buildPrivacyPayload(isPrivate: Boolean): ByteArray = byteArrayOf(if (isPrivate) 1 else 0)
+
+    fun parsePrivacyPayload(payload: ByteArray): Boolean = payload.isNotEmpty() && payload[0] == 1.toByte()
 
     fun parseHeartbeatPayload(payload: ByteArray): Long {
         return ByteBuffer.wrap(payload).order(ByteOrder.BIG_ENDIAN).long

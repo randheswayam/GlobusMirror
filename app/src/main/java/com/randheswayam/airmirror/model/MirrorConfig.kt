@@ -66,4 +66,12 @@ data class StreamStats(
     val droppedFrames: Int = 0,
     val reconnectAttempt: Int = 0,
     val errorMessage: String? = null,
+    /** "USB" or "Wi-Fi" while streaming. */
+    val transport: String = "",
+    /** While on USB: a Wi-Fi route to the PC exists, so unplugging keeps the stream going. */
+    val wifiBackupReady: Boolean? = null,
+    /** Games-only privacy: the stream is paused because a non-game app is in front. */
+    val privacyPaused: Boolean = false,
+    val pausedAppLabel: String? = null,
+    val pausedAppPackage: String? = null,
 )

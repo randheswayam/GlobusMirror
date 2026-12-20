@@ -23,6 +23,11 @@ class AudioCaptureSender(
     private var audioRecord: AudioRecord? = null
     private val running = AtomicBoolean(false)
     private var captureThread: Thread? = null
+    private var sendErrors = 0
+
+    /** True while privacy mode is on: audio is captured but not sent. */
+    @Volatile
+    var muted: Boolean = false
 
     @SuppressLint("MissingPermission")
     fun start() {
@@ -72,9 +77,22 @@ class AudioCaptureSender(
             while (running.get()) {
                 val read = record.read(buffer, 0, buffer.size)
                 if (read > 0) {
+                    // Privacy mode (a non-game app is in front): send nothing, so no other app's
+                    // sound ever leaves the phone.
+                    if (muted) continue
                     val payload = if (read == buffer.size) buffer.copyOf() else buffer.copyOf(read)
                     val ptsUs = SystemClock.elapsedRealtimeNanos() / 1000L
-                    senderProvider()?.sendFrame(payload, ptsUs, isKeyFrame = true)
+                    // A send can fail while USB is unplugged or the transport is being switched.
+                    // Drop that chunk and keep capturing: the next sender takes over seamlessly.
+                    try {
+                        senderProvider()?.sendFrame(payload, ptsUs, isKeyFrame = true)
+                    } catch (e: Exception) {
+                        sendErrors++
+                        if (sendErrors % 250 == 1) Log.w(TAG, "Audio send failed (transport switching?): ${e.message}")
+                    }
+                } else if (read < 0) {
+                    Log.w(TAG, "AudioRecord read error: $read")
+                    Thread.sleep(5)
                 }
             }
         } catch (e: Exception) {

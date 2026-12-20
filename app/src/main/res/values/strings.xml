@@ -1,4 +1,4 @@
 <resources>
     <string name="app_name">GlobusMirror</string>
-    <string name="accessibility_service_description">Allows GlobusMirror PC KeyMapper to inject keyboard and mouse touch gestures wirelessly without root.</string>
+    <string name="accessibility_service_description">Lets GlobusMirror play your games with your PC\'s keyboard, mouse or controller, and pauses the stream (black screen, no sound) whenever you leave a game, so other apps are never shown on your PC. GlobusMirror only notes which app is in front; it never reads what is on the screen.</string>
 </resources>

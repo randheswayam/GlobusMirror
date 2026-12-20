@@ -3,6 +3,9 @@
 
 package com.randheswayam.airmirror
 
+import com.randheswayam.airmirror.privacy.GameGuard
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import android.Manifest
 import android.app.Activity
 import android.content.Context
@@ -83,6 +86,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
 
         prefs = MirrorPreferences(this)
+        GameGuard.init(this)
         discoveryManager = NsdDiscoveryManager(this)
         configState = prefs.loadConfig()
         pairedPcsState = prefs.loadPairedPcs()
@@ -91,6 +95,7 @@ class MainActivity : ComponentActivity() {
             AirMirrorTheme {
                 val stats by MirrorStateHolder.stats.collectAsState()
                 val discovered by discoveryManager.discoveredPcs.collectAsState()
+                val guard by GameGuard.state.collectAsState()
 
                 LaunchedEffect(stats.state) {
                     pairedPcsState = prefs.loadPairedPcs()
@@ -104,6 +109,10 @@ class MainActivity : ComponentActivity() {
                         pairedPcs = pairedPcsState,
                         discoveredPcs = discovered,
                         keyMapperEnabled = keyMapperEnabledState,
+                        guard = guard,
+                        onToggleGamesOnly = { GameGuard.setEnabled(this, it) },
+                        loadApps = { withContext(Dispatchers.Default) { GameGuard.listApps(this@MainActivity) } },
+                        onSetGame = { pkg, isGame -> GameGuard.setGame(this, pkg, isGame) },
                         onOpenAccessibilitySettings = {
                             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
                         },

@@ -46,3 +46,6 @@ paired_devices.json
 # Release archives and slide decks (not source code)
 *.zip
 *.pptx
+
+# Developer script logs
+tools/dev/logs/

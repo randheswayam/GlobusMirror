@@ -3,59 +3,43 @@
 
 package com.randheswayam.airmirror.ui.theme
 
-import android.app.Activity
-import android.os.Build
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.dynamicDarkColorScheme
-import androidx.compose.material3.dynamicLightColorScheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.graphics.Color
 
-private val DarkColorScheme = darkColorScheme(
-    primary = Purple80,
-    secondary = PurpleGrey80,
-    tertiary = Pink80
-)
-
-private val LightColorScheme = lightColorScheme(
-    primary = Purple40,
-    secondary = PurpleGrey40,
-    tertiary = Pink40
-
-    /* Other default colors to override
-    background = Color(0xFFFFFBFE),
-    surface = Color(0xFFFFFBFE),
-    onPrimary = Color.White,
-    onSecondary = Color.White,
-    onTertiary = Color.White,
-    onBackground = Color(0xFF1C1B1F),
-    onSurface = Color(0xFF1C1B1F),
-    */
+// One dark, high-contrast look for every phone (no wallpaper-based colours), made for gaming.
+private val GamingColorScheme = darkColorScheme(
+    primary = Accent,
+    onPrimary = Color(0xFF00222F),
+    primaryContainer = AccentDim,
+    onPrimaryContainer = Color(0xFFCFF1FF),
+    secondary = Live,
+    onSecondary = Color(0xFF00210F),
+    secondaryContainer = Color(0xFF1F3A2A),
+    onSecondaryContainer = Color(0xFFCFF5DC),
+    tertiary = Warn,
+    background = Background,
+    onBackground = OnSurface,
+    surface = Surface,
+    onSurface = OnSurface,
+    surfaceVariant = SurfaceHigh,
+    onSurfaceVariant = OnSurfaceMuted,
+    surfaceContainer = Surface,
+    surfaceContainerHigh = SurfaceHigh,
+    surfaceContainerHighest = SurfaceHigh,
+    error = Danger,
+    onError = Color(0xFF2D0000),
+    errorContainer = Color(0xFF4A1C1C),
+    onErrorContainer = Color(0xFFFFDAD6),
+    outline = Color(0xFF3A4252),
 )
 
 @Composable
-fun AirMirrorTheme(
-    darkTheme: Boolean = isSystemInDarkTheme(),
-    // Dynamic color is available on Android 12+
-    dynamicColor: Boolean = true,
-    content: @Composable () -> Unit
-) {
-    val colorScheme = when {
-        dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
-            val context = LocalContext.current
-            if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
-        }
-
-        darkTheme -> DarkColorScheme
-        else -> LightColorScheme
-    }
-
+fun AirMirrorTheme(content: @Composable () -> Unit) {
     MaterialTheme(
-        colorScheme = colorScheme,
+        colorScheme = GamingColorScheme,
         typography = Typography,
-        content = content
+        content = content,
     )
 }

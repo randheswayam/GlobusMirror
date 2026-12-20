@@ -34,7 +34,16 @@ On first run, it creates a `.venv`, installs `av`, `pygame`, `zeroconf`, and `nu
 - **Edit mode (`F9`):** drag buttons to move them · click an empty spot and press any key to add a button · click a button and press a key to rebind it · `Delete` removes it.
 - `Ctrl+↑` / `Ctrl+↓` — Aim sensitivity (saved per profile). `WASD` is the movement stick.
 
-> The keymapper needs the **GlobusMirror accessibility service** enabled on the phone (Settings → Accessibility → GlobusMirror). It is only used to replay touches sent by your paired PC.
+**Game controller (Xbox, PlayStation and others, plugged into the PC):**
+- Left stick moves (half tilt walks), right stick aims, right trigger fires, left trigger aims down sights.
+- Buttons, bumpers and the D-pad press the same on-screen spots as the keyboard keys (A = `Space`, B = `C`, X = `R`, Y = `E`, LB = `G`, RB = `Z`, D-pad up/right = `1`/`2`, Back = `Tab`).
+- Rebind in edit mode (`F9`): click an on-screen button, then press a controller button. Bindings are saved per profile.
+- The keymapper turns on by itself the first time you touch the controller.
+
+> The keymapper and controller need the **GlobusMirror accessibility service** enabled on the phone (Settings → Accessibility → GlobusMirror). It replays touches sent by your paired PC and tells the app which app is in front (for games-only privacy). It never reads what is on the screen.
+
+### Games-only privacy
+GlobusMirror is made for games. When you leave the game (home screen, chats, a banking app, the notification shade), the PC window turns black with "Paused for privacy", game audio stops and PC input is ignored, so OBS never records your other apps. The stream resumes the moment you return to the game. Games are detected from Android's game category; use **Manage games** in the app to add a game it missed, or tap **"... is a game: allow it"** on the status card. You can switch the feature off in the app.
 
 ### 2. Build & Install the Android App
 Download `GlobusMirror.apk` from the [Releases page](https://github.com/randheswayam/GlobusMirror/releases), or open this project in **Android Studio** and click **Run** on your Android 7.0+ device (internal audio needs Android 10+), or build the debug APK via Gradle:
@@ -59,7 +68,8 @@ The APK is output to `app\build\outputs\apk\debug\app-debug.apk`.
 - **Internal Audio (Android 10+):** Some games opt out of `AudioPlaybackCapture`. If a game blocks internal audio, disable the audio toggle in GlobusMirror settings.
 - **Battery Optimization:** If Android kills the stream in the background, disable battery optimization for GlobusMirror in Android Settings.
 - **USB mode (lowest latency):** with USB debugging enabled and `adb` installed, plug the phone in. The receiver sets up `adb reverse` automatically and the app switches video and audio to the cable without stopping the stream.
-- **GPU decoding:** on Windows the receiver decodes video on the GPU (D3D11VA) and falls back to the CPU automatically. Start it with `--no-gpu` to force CPU decoding.
+- **GPU decoding:** the receiver decodes on the CPU by default (lowest latency, no frame buffering). Start it with `--gpu` to try D3D11VA GPU decoding on Windows; it falls back to the CPU automatically.
+- **Unplugging USB mid-game:** the stream moves to Wi-Fi within about a second, with sound, as long as the phone is on the same Wi-Fi or hotspot as the PC. The app shows **Wi-Fi backup ready** while on USB when this will work. Plugging the cable back in moves the stream to USB again without interrupting the game.
 - **Packet loss recovery:** if a Wi-Fi packet is lost, the PC asks the phone for a fresh keyframe immediately, so the picture recovers in about one round trip instead of smearing until the next scheduled keyframe.
 
 ## Intended Use

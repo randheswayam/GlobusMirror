@@ -94,4 +94,12 @@ class ProtocolTest {
             assertTrue(parsed.audioEnabled)
         }
     }
+
+    @Test
+    fun privacyPayloadRoundTrip() {
+        assertEquals(AirMirrorProtocol.MSG_PRIVACY, 0x0A.toByte())
+        assertEquals(true, AirMirrorProtocol.parsePrivacyPayload(AirMirrorProtocol.buildPrivacyPayload(true)))
+        assertEquals(false, AirMirrorProtocol.parsePrivacyPayload(AirMirrorProtocol.buildPrivacyPayload(false)))
+        assertEquals(false, AirMirrorProtocol.parsePrivacyPayload(ByteArray(0)))
+    }
 }

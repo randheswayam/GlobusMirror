@@ -13,6 +13,9 @@ Features
 - Edit mode (F9): drag buttons, click an empty spot + press a key to add a binding,
   click a button + press a key to rebind, Delete/Backspace to remove
 - 5 profiles (one per game), F10 cycles; aim sensitivity per profile (Ctrl+Up / Ctrl+Down)
+- Game controllers (see controller.py): left stick moves, right stick aims, triggers fire/ADS,
+  buttons press the same on-screen spots as keyboard keys (per-profile "pad" bindings)
+- Input can be blocked (privacy mode): nothing is sent while the phone is outside a game
 """
 
 import json
@@ -53,7 +56,25 @@ DEFAULT_KEYMAP = {
         "tab": {"x": 0.12, "y": 0.88, "label": "TAB"},
         "g": {"x": 0.66, "y": 0.88, "label": "G"},
     },
+    # Controller button -> name of a binding in "keys" (it presses the same screen spot).
+    "pad": {
+        "a": "space",
+        "b": "c",
+        "x": "r",
+        "y": "e",
+        "leftshoulder": "g",
+        "rightshoulder": "z",
+        "dpup": "1",
+        "dpright": "2",
+        "back": "tab",
+    },
+    "pad_aim_speed": 1.0,
 }
+
+PAD_BUTTONS = (
+    "a", "b", "x", "y", "leftshoulder", "rightshoulder", "leftstick", "rightstick",
+    "dpup", "dpdown", "dpleft", "dpright", "back", "start",
+)
 
 MOVE_KEYS = {pygame.K_w: "w", pygame.K_a: "a", pygame.K_s: "s", pygame.K_d: "d"}
 # Keys that can never be bound: movement, Esc, and the F-keys (receiver controls).
@@ -61,6 +82,12 @@ RESERVED_KEYS = set(MOVE_KEYS) | {pygame.K_ESCAPE} | {
     getattr(pygame, f"K_F{i}") for i in range(1, 13)
 }
 DELETE_KEYS = {pygame.K_DELETE, pygame.K_BACKSPACE}
+
+PAD_LABELS = {
+    "a": "A", "b": "B", "x": "X", "y": "Y", "leftshoulder": "LB", "rightshoulder": "RB",
+    "leftstick": "L3", "rightstick": "R3", "dpup": "D-UP", "dpdown": "D-DN",
+    "dpleft": "D-L", "dpright": "D-R", "back": "BACK", "start": "START",
+}
 
 Mapper = Callable[[float, float], Tuple[float, float]]
 
@@ -75,7 +102,7 @@ def _clamp01(v: float) -> float:
 
 class KeyMapper:
     def __init__(self, send_input: Callable[[int, int, float, float], None]) -> None:
-        self.send_input = send_input
+        self._send_raw = send_input
         self.enabled = False
         self.edit_mode = False
         self.aim_lock = False
@@ -95,10 +122,27 @@ class KeyMapper:
         self.ads_held = False
         self.mouse_touch_active = False
         self.held_keys: Dict[str, int] = {}
+        self.stick = (0.0, 0.0)  # controller left stick, -1..1
+        # Privacy mode: the phone is outside a game, so no touch may be sent.
+        self.blocked = False
+        self.pad_select_pending = False
         self.drag_target: Optional[str] = None
         self.selected: Optional[str] = None
         self.last_click: Optional[Tuple[float, float]] = None
         self.status_text = ""
+
+    def send_input(self, action: int, ptr: int, x: float, y: float) -> None:
+        # Lifting a finger is always allowed (so nothing stays pressed); new touches are not
+        # sent while blocked.
+        if self.blocked and action != INPUT_UP:
+            return
+        self._send_raw(action, ptr, x, y)
+
+    def set_blocked(self, blocked: bool) -> None:
+        if blocked and not self.blocked:
+            self.release_all()
+            self.set_aim_lock(False)
+        self.blocked = blocked
 
     # ------------------------------------------------------------------ profiles
     def _load_settings(self) -> int:
@@ -149,6 +193,16 @@ class KeyMapper:
                 for name, v in data["keys"].items()
                 if isinstance(v, dict)
             }
+        if isinstance(data.get("pad"), dict):
+            base["pad"] = {
+                str(btn): str(target)
+                for btn, target in data["pad"].items()
+                if str(btn) in PAD_BUTTONS and target
+            }
+        try:
+            base["pad_aim_speed"] = max(0.2, min(4.0, float(data.get("pad_aim_speed", 1.0))))
+        except (TypeError, ValueError):
+            base["pad_aim_speed"] = 1.0
         if data.get("name"):
             base["name"] = str(data["name"])[:32]
         return base
@@ -225,6 +279,7 @@ class KeyMapper:
         """Lift every finger. Called on disable, profile switch, edit mode and focus loss."""
         for k in self.wasd_held:
             self.wasd_held[k] = False
+        self.stick = (0.0, 0.0)
         if self.dpad_active:
             d = self.keymap["dpad"]
             self.send_input(INPUT_UP, PTR_DPAD, d["cx"], d["cy"])
@@ -263,6 +318,11 @@ class KeyMapper:
     def _update_dpad(self) -> None:
         dx = (1.0 if self.wasd_held["d"] else 0.0) - (1.0 if self.wasd_held["a"] else 0.0)
         dy = (1.0 if self.wasd_held["s"] else 0.0) - (1.0 if self.wasd_held["w"] else 0.0)
+        magnitude = 1.0
+        if dx == 0.0 and dy == 0.0 and self.stick != (0.0, 0.0):
+            # Analog stick: partial tilt = partial joystick (walk vs run).
+            dx, dy = self.stick
+            magnitude = min(1.0, math.hypot(dx, dy))
         dpad = self.keymap["dpad"]
         if dx == 0.0 and dy == 0.0:
             if self.dpad_active:
@@ -270,8 +330,9 @@ class KeyMapper:
                 self.dpad_active = False
             return
         length = math.hypot(dx, dy)
-        nx = max(0.01, min(0.99, dpad["cx"] + (dx / length) * dpad["radius"]))
-        ny = max(0.01, min(0.99, dpad["cy"] + (dy / length) * dpad["radius"]))
+        reach = dpad["radius"] * magnitude
+        nx = max(0.01, min(0.99, dpad["cx"] + (dx / length) * reach))
+        ny = max(0.01, min(0.99, dpad["cy"] + (dy / length) * reach))
         if not self.dpad_active:
             self.send_input(INPUT_DOWN, PTR_DPAD, dpad["cx"], dpad["cy"])
             self.dpad_active = True
@@ -323,15 +384,7 @@ class KeyMapper:
                 self.wasd_held[MOVE_KEYS[event.key]] = is_down
                 self._update_dpad()
                 return True
-            name = self.key_name(event.key)
-            cfg = self.keymap["keys"].get(name)
-            if cfg is not None:
-                if is_down and name not in self.held_keys:
-                    ptr = self._pointer_for(name)
-                    self.held_keys[name] = ptr
-                    self.send_input(INPUT_DOWN, ptr, cfg["x"], cfg["y"])
-                elif not is_down and name in self.held_keys:
-                    self.send_input(INPUT_UP, self.held_keys.pop(name), cfg["x"], cfg["y"])
+            self.press_binding(self.key_name(event.key), is_down)
             # Game mode: every plain key belongs to the game (receiver shortcuts need Ctrl / F-keys).
             return True
 
@@ -339,38 +392,92 @@ class KeyMapper:
             if event.type == pygame.MOUSEMOTION:
                 dx, dy = event.rel
                 if dx or dy:
-                    aim = self.keymap["aim"]
-                    sens = aim["sensitivity"]
-                    if not self.aim_active:
-                        self.aim_pos = [aim["cx"], aim["cy"]]
-                        self.send_input(INPUT_DOWN, PTR_AIM, self.aim_pos[0], self.aim_pos[1])
-                        self.aim_active = True
-                    self.aim_pos[0] += dx * sens
-                    self.aim_pos[1] += dy * sens
-                    if not (0.25 <= self.aim_pos[0] <= 0.96 and 0.10 <= self.aim_pos[1] <= 0.85):
-                        # Out of the look area: lift and re-centre the swipe
-                        self.send_input(INPUT_UP, PTR_AIM, self.aim_pos[0], self.aim_pos[1])
-                        self.aim_pos = [aim["cx"], aim["cy"]]
-                        self.send_input(INPUT_DOWN, PTR_AIM, self.aim_pos[0], self.aim_pos[1])
-                    else:
-                        self.send_input(INPUT_MOVE, PTR_AIM, self.aim_pos[0], self.aim_pos[1])
+                    sens = self.keymap["aim"]["sensitivity"]
+                    self.aim_move(dx * sens, dy * sens)
                 return True
             if event.type in (pygame.MOUSEBUTTONDOWN, pygame.MOUSEBUTTONUP):
                 down = event.type == pygame.MOUSEBUTTONDOWN
-                act = INPUT_DOWN if down else INPUT_UP
                 if event.button == 1:
-                    f = self.keymap["fire"]
-                    if down != self.fire_held:
-                        self.fire_held = down
-                        self.send_input(act, PTR_FIRE, f["x"], f["y"])
+                    self.set_fire(down)
                     return True
                 if event.button == 3:
-                    a = self.keymap["ads"]
-                    if down != self.ads_held:
-                        self.ads_held = down
-                        self.send_input(act, PTR_ADS, a["x"], a["y"])
+                    self.set_ads(down)
                     return True
         return False
+
+    # ------------------------------------------------------------------ shared actions
+    # Used by the mouse (aim lock) and by game controllers.
+    def aim_move(self, dx: float, dy: float) -> None:
+        """Move the look finger by (dx, dy) in phone-normalized units."""
+        aim = self.keymap["aim"]
+        if not self.aim_active:
+            self.aim_pos = [aim["cx"], aim["cy"]]
+            self.send_input(INPUT_DOWN, PTR_AIM, self.aim_pos[0], self.aim_pos[1])
+            self.aim_active = True
+        self.aim_pos[0] += dx
+        self.aim_pos[1] += dy
+        if not (0.25 <= self.aim_pos[0] <= 0.96 and 0.10 <= self.aim_pos[1] <= 0.85):
+            # Out of the look area: lift and re-centre the swipe
+            self.send_input(INPUT_UP, PTR_AIM, self.aim_pos[0], self.aim_pos[1])
+            self.aim_pos = [aim["cx"], aim["cy"]]
+            self.send_input(INPUT_DOWN, PTR_AIM, self.aim_pos[0], self.aim_pos[1])
+        else:
+            self.send_input(INPUT_MOVE, PTR_AIM, self.aim_pos[0], self.aim_pos[1])
+
+    def aim_release(self) -> None:
+        if self.aim_active:
+            self.send_input(INPUT_UP, PTR_AIM, self.aim_pos[0], self.aim_pos[1])
+            self.aim_active = False
+
+    def set_fire(self, down: bool) -> None:
+        f = self.keymap["fire"]
+        if down != self.fire_held:
+            self.fire_held = down
+            self.send_input(INPUT_DOWN if down else INPUT_UP, PTR_FIRE, f["x"], f["y"])
+
+    def set_ads(self, down: bool) -> None:
+        a = self.keymap["ads"]
+        if down != self.ads_held:
+            self.ads_held = down
+            self.send_input(INPUT_DOWN if down else INPUT_UP, PTR_ADS, a["x"], a["y"])
+
+    def set_stick(self, dx: float, dy: float) -> None:
+        """Controller left stick (-1..1 each, dead zone already applied)."""
+        if (dx, dy) == self.stick:
+            return
+        self.stick = (dx, dy)
+        self._update_dpad()
+
+    def press_binding(self, name: str, down: bool) -> bool:
+        """Hold or release the on-screen spot bound to keyboard key `name`."""
+        cfg = self.keymap["keys"].get(name)
+        if cfg is None:
+            return False
+        if down and name not in self.held_keys:
+            ptr = self._pointer_for(name)
+            self.held_keys[name] = ptr
+            self.send_input(INPUT_DOWN, ptr, cfg["x"], cfg["y"])
+        elif not down and name in self.held_keys:
+            self.send_input(INPUT_UP, self.held_keys.pop(name), cfg["x"], cfg["y"])
+        return True
+
+    def pad_button(self, button: str, down: bool) -> None:
+        """A controller button. In edit mode it binds to the selected on-screen button."""
+        if self.edit_mode:
+            if down and self.selected and self.selected.startswith("key:"):
+                target = self.selected.split(":", 1)[1]
+                pad = self.keymap.setdefault("pad", {})
+                pad[button] = target
+                self.status_text = f"Controller {button.upper()} -> {target.upper()}"
+                self.save()
+            elif down:
+                self.status_text = "Click an on-screen button first, then press a controller button"
+            return
+        if not self.enabled:
+            return
+        target = self.keymap.get("pad", {}).get(button)
+        if target:
+            self.press_binding(target, down)
 
     def _handle_edit(self, event: pygame.event.Event, to_phone) -> bool:
         if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
@@ -397,6 +504,9 @@ class KeyMapper:
                 if self.selected and self.selected.startswith("key:"):
                     name = self.selected.split(":", 1)[1]
                     self.keymap["keys"].pop(name, None)
+                    pad = self.keymap.get("pad", {})
+                    for btn in [b for b, t in pad.items() if t == name]:
+                        pad.pop(btn)
                     self.status_text = f"Removed {name.upper()}"
                     self.selected = None
                     self.save()
@@ -409,6 +519,9 @@ class KeyMapper:
                 old = self.selected.split(":", 1)[1]
                 pos = self.keymap["keys"].pop(old, {"x": 0.5, "y": 0.5})
                 self.keymap["keys"][name] = {"x": pos["x"], "y": pos["y"], "label": label}
+                pad = self.keymap.get("pad", {})
+                for btn in [b for b, t in pad.items() if t == old]:
+                    pad[btn] = name  # controller bindings follow the button
                 self.selected = f"key:{name}"
                 self.status_text = f"Rebound {old.upper()} -> {label}"
             elif self.selected is None and self.last_click is not None:
@@ -482,13 +595,20 @@ class KeyMapper:
             pt = self.keymap[name]
             badge(to_px(pt.get("cx", pt.get("x", 0.5)), pt.get("cy", pt.get("y", 0.5))), text, color, 22,
                   self.selected == name)
+        pad_for = {}
+        for btn, target in self.keymap.get("pad", {}).items():
+            pad_for.setdefault(target, []).append(PAD_LABELS.get(btn, btn.upper()))
         for kname, pt in self.keymap["keys"].items():
-            badge(to_px(pt["x"], pt["y"]), pt.get("label", kname.upper()), (80, 255, 140), 18,
+            label = pt.get("label", kname.upper())
+            if kname in pad_for:
+                label = f"{label}/{'/'.join(pad_for[kname])}"
+            badge(to_px(pt["x"], pt["y"]), label, (80, 255, 140), 18,
                   self.selected == f"key:{kname}")
 
         help_lines = [
             f"EDIT KEYMAP - {self.profile_name}   (F9 save & exit, F10 next profile)",
             "Click empty spot + press key = add | Click button + key = rebind | Delete = remove | Drag = move",
+            "Controller: click a button, then press a controller button to bind it",
         ]
         if self.status_text:
             help_lines.append(self.status_text)

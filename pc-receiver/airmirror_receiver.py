@@ -29,6 +29,7 @@ import numpy as np
 import pygame
 from zeroconf import ServiceInfo, Zeroconf
 
+from controller import ControllerInput
 from keymapper import KeyMapper
 from side_menu import SideMenu
 
@@ -54,6 +55,7 @@ MSG_STOP_STREAM = 0x06
 MSG_INPUT_EVENT = 0x07
 MSG_REMOTE_SETTINGS = 0x08
 MSG_REQUEST_KEYFRAME = 0x09
+MSG_PRIVACY = 0x0A  # phone -> PC: 1 = a non-game app is in front (show black), 0 = back in game
 
 PAIR_OK = 0x00
 PAIR_INVALID_CODE = 0x01
@@ -230,6 +232,11 @@ class ReceiverState:
         self.clock_offset_us: Optional[float] = None
         self.latency_ms: float = 0.0
         self.failed_pair_attempts: int = 0
+        # Privacy mode: the phone left the game, so the PC shows black, mutes and sends no input.
+        self.privacy: bool = False
+        self.transport: str = ""  # "USB" or "Wi-Fi" while connected
+        self.adb_path: Optional[str] = None
+        self.usb_devices: int = 0
         self._last_keyframe_request: float = 0.0
 
     def accepts_udp_from(self, ip: str) -> bool:
@@ -261,6 +268,8 @@ class ReceiverState:
     def send_input_event(self, action: int, pointer_id: int, norm_x: float, norm_y: float) -> None:
         sock = self.control_client
         if sock is None:
+            return
+        if self.privacy and action != 2:  # never touch a non-game app; lifting a finger is fine
             return
         payload = struct.pack(">BBff", action & 0xFF, pointer_id & 0xFF, norm_x, norm_y)
         try:
@@ -493,6 +502,7 @@ def handle_control_client(state: ReceiverState, client: socket.socket, addr: Tup
             if addr[0] != "127.0.0.1":
                 state.last_client_ip = addr[0]
             state.explicit_stop = False
+            state.transport = "USB" if addr[0] == "127.0.0.1" else "Wi-Fi"
 
         if old_client is not None:
             try:
@@ -558,6 +568,15 @@ def handle_control_client(state: ReceiverState, client: socket.socket, addr: Tup
                     state.clock_offset_us = ordered[len(ordered) // 2]
                 with state.control_send_lock:
                     write_tcp_message(client, MSG_HEARTBEAT_PONG, mpayload)
+            elif mtype == MSG_PRIVACY:
+                private = bool(mpayload[:1] == b"\x01")
+                if private != state.privacy:
+                    state.privacy = private
+                    with state.pcm_lock:
+                        state.pcm_buf.clear()
+                    print(f"[Privacy] {'Phone left the game: PC shows black' if private else 'Back in game'}")
+                if not private:
+                    state.request_keyframe()
             elif mtype == MSG_STOP_STREAM:
                 explicit_stop = True
                 print(f"[TCP] {device_name} stopped streaming")
@@ -572,6 +591,9 @@ def handle_control_client(state: ReceiverState, client: socket.socket, addr: Tup
                 state.client_ip = None
                 state.last_disconnect_mono = time.monotonic()
                 state.explicit_stop = explicit_stop
+                state.transport = ""
+                if explicit_stop:
+                    state.privacy = False
         client.close()
 
 
@@ -877,6 +899,8 @@ def udp_audio_loop(state: ReceiverState) -> None:
             assembled = reassembler.push_packet(pkt_data)
             if assembled is not None:
                 _, pcm_bytes, _ = assembled
+                if state.privacy:
+                    continue
                 with buf_lock:
                     pcm_buf.extend(pcm_bytes)
                     if len(pcm_buf) > max_buf_bytes:
@@ -951,6 +975,7 @@ def usb_adb_watcher(state: ReceiverState, control_port: int, video_port: int) ->
         print("[USB] adb not found: USB mode disabled (place platform-tools next to GlobusMirror.exe)")
         return
     print(f"[USB] Ready for instant USB connection ({adb})")
+    state.adb_path = adb
     usb_token = get_or_create_usb_token()
     last_devices: set = set()
     creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -990,12 +1015,21 @@ def usb_adb_watcher(state: ReceiverState, control_port: int, video_port: int) ->
                         creationflags=creation_flags,
                     )
                 if serial not in last_devices:
-                    print(f"[USB] Instant-pairing USB device {serial}")
-                    _provision_usb_device(adb, serial, usb_token, control_port, creation_flags)
+                    busy = state.connected_device is not None or (
+                        not state.explicit_stop and time.monotonic() - state.last_disconnect_mono < 10.0
+                    )
+                    if busy:
+                        # Already streaming (e.g. over Wi-Fi): the phone switches to USB by itself
+                        # within a second. Don't open the app on the phone, it would hide the game.
+                        print(f"[USB] Cable plugged in: {serial} (stream moves to USB automatically)")
+                    else:
+                        print(f"[USB] Instant-pairing USB device {serial}")
+                        _provision_usb_device(adb, serial, usb_token, control_port, creation_flags)
 
             for serial in last_devices - current:
-                print(f"[USB] Cable unplugged: {serial}")
+                print(f"[USB] Cable unplugged: {serial} (stream continues over Wi-Fi if available)")
             last_devices = current
+            state.usb_devices = len(current)
         except Exception:
             pass
         time.sleep(0.8)
@@ -1054,13 +1088,17 @@ def _handle_tcp_media_client(state: ReceiverState, client: socket.socket) -> Non
                 except Exception as exc:
                     print(f"[USB] Decode error: {exc}", file=sys.stderr)
             elif stream_type == STREAM_AUDIO:
+                if state.privacy:
+                    continue
                 with state.pcm_lock:
                     state.pcm_buf.extend(payload)
                     if len(state.pcm_buf) > 3840 * 12:
                         del state.pcm_buf[: len(state.pcm_buf) - 3840 * 3]
 
             now = time.monotonic()
-            if now - last_stat_time >= 1.0:
+            # Audio arrives on its own connection over USB: only the video connection reports
+            # stats, otherwise the audio thread would overwrite the FPS with 0.
+            if stream_type != STREAM_AUDIO and now - last_stat_time >= 1.0:
                 elapsed = now - last_stat_time
                 with state.lock:
                     state.fps = int(frames_window / elapsed)
@@ -1072,6 +1110,91 @@ def _handle_tcp_media_client(state: ReceiverState, client: socket.socket) -> Non
         pass
     finally:
         client.close()
+
+
+# ---------------------------------------------------------------------- screens
+ACCENT = (110, 210, 255)
+BG = (14, 16, 22)
+CARD = (26, 30, 40)
+MUTED = (150, 160, 176)
+OK_GREEN = (90, 220, 140)
+WARN = (255, 190, 90)
+
+
+def _card(screen: pygame.Surface, rect: pygame.Rect) -> None:
+    pygame.draw.rect(screen, CARD, rect, border_radius=14)
+
+
+def draw_ready_screen(screen, fonts, state: "ReceiverState", lan_ips, port: int, pad_connected: bool) -> None:
+    """Waiting screen: pairing code plus the status of each way to connect."""
+    screen.fill(BG)
+    sw, sh = screen.get_size()
+    cx = sw // 2
+    y = max(24, sh // 2 - 230)
+    title = fonts["title"].render("GlobusMirror", True, (240, 244, 250))
+    screen.blit(title, title.get_rect(midtop=(cx, y)))
+    sub = fonts["body"].render("Low-latency game mirroring. Open GlobusMirror on your phone to connect.", True, MUTED)
+    screen.blit(sub, sub.get_rect(midtop=(cx, y + 52)))
+
+    code_card = pygame.Rect(0, 0, min(520, sw - 40), 130)
+    code_card.midtop = (cx, y + 96)
+    _card(screen, code_card)
+    lbl = fonts["label"].render("WI-FI PAIRING CODE", True, MUTED)
+    screen.blit(lbl, lbl.get_rect(midtop=(cx, code_card.top + 14)))
+    code = " ".join([state.pairing_code[:3], state.pairing_code[3:]])
+    code_s = fonts["code"].render(code, True, ACCENT)
+    screen.blit(code_s, code_s.get_rect(midtop=(cx, code_card.top + 38)))
+
+    rows = []
+    if state.adb_path is None:
+        rows.append(("USB", "adb not found: put platform-tools next to GlobusMirror.exe", WARN))
+    elif state.usb_devices:
+        rows.append(("USB", "Phone detected: connecting automatically", OK_GREEN))
+    else:
+        rows.append(("USB", "Plug in your phone (USB debugging on) for the lowest latency", MUTED))
+    if lan_ips:
+        rows.append(("Wi-Fi", f"Ready on {', '.join(lan_ips)} (port {port}). 5 GHz Wi-Fi recommended", OK_GREEN))
+    else:
+        rows.append(("Wi-Fi", "No network: connect this PC to Wi-Fi or your phone's hotspot", WARN))
+    rows.append(("Controller", "Connected: it works as soon as the game starts" if pad_connected
+                 else "Optional: plug in an Xbox or PlayStation controller", OK_GREEN if pad_connected else MUTED))
+
+    status_card = pygame.Rect(0, 0, min(760, sw - 40), 30 + 34 * len(rows))
+    status_card.midtop = (cx, code_card.bottom + 18)
+    _card(screen, status_card)
+    ry = status_card.top + 16
+    for name, text, color in rows:
+        pygame.draw.circle(screen, color, (status_card.left + 26, ry + 11), 6)
+        n = fonts["label"].render(name.upper(), True, (230, 234, 240))
+        screen.blit(n, (status_card.left + 42, ry + 2))
+        t = fonts["body"].render(text, True, MUTED)
+        screen.blit(t, (status_card.left + 150, ry))
+        ry += 34
+
+    hint = fonts["small"].render(
+        "Ctrl+O menu | Ctrl+S stats | B borderless for OBS | F7 keymapper | F8 aim | F9 edit | F10 profile",
+        True, (110, 120, 135),
+    )
+    screen.blit(hint, hint.get_rect(midtop=(cx, status_card.bottom + 16)))
+
+
+def draw_privacy_screen(screen, fonts) -> None:
+    """Shown (and captured by OBS) while the phone is outside a game: pure black plus a note."""
+    screen.fill((0, 0, 0))
+    sw, sh = screen.get_size()
+    t = fonts["body"].render("Paused for privacy", True, (200, 205, 215))
+    screen.blit(t, t.get_rect(center=(sw // 2, sh // 2 - 14)))
+    s2 = fonts["small"].render("Stream resumes when you return to your game", True, (110, 115, 125))
+    screen.blit(s2, s2.get_rect(center=(sw // 2, sh // 2 + 16)))
+
+
+def draw_center_message(screen, fonts, title: str, body: str) -> None:
+    screen.fill(BG)
+    sw, sh = screen.get_size()
+    t = fonts["title"].render(title, True, (240, 244, 250))
+    screen.blit(t, t.get_rect(center=(sw // 2, sh // 2 - 24)))
+    b = fonts["body"].render(body, True, MUTED)
+    screen.blit(b, b.get_rect(center=(sw // 2, sh // 2 + 22)))
 
 
 def main() -> None:
@@ -1117,6 +1240,7 @@ def main() -> None:
     rotation_deg = 0
     auto_crop = True
     keymapper = KeyMapper(state.send_input_event)
+    pad = ControllerInput(keymapper)
     side_menu = SideMenu()
     video_rect: Tuple[int, int, int, int] = (0, 0, win_w, win_h)
 
@@ -1273,9 +1397,15 @@ def main() -> None:
         return surf
 
     screen = create_window(win_w, win_h)
-    font_big = pygame.font.SysFont("Segoe UI", 42, bold=True)
-    font_med = pygame.font.SysFont("Segoe UI", 22)
+    pad.init()
     font_small = pygame.font.SysFont("Consolas", 16)
+    fonts = {
+        "title": pygame.font.SysFont("Segoe UI", 40, bold=True),
+        "code": pygame.font.SysFont("Consolas", 64, bold=True),
+        "body": pygame.font.SysFont("Segoe UI", 20),
+        "label": pygame.font.SysFont("Segoe UI", 15, bold=True),
+        "small": font_small,
+    }
     clock = pygame.time.Clock()
 
     last_video_shape: Optional[Tuple[int, int]] = None
@@ -1305,9 +1435,14 @@ def main() -> None:
             )
             session_active = state.connected_device is not None or in_reconnect_grace
 
+            keymapper.set_blocked(state.privacy)
             for event in pygame.event.get():
                 hotkey = None
                 ctrl = bool(getattr(event, "mod", 0) & pygame.KMOD_CTRL)
+                if pad.handle_event(event):
+                    if pad.status_text:
+                        status_until = max(status_until, pad.status_until)
+                    continue
                 if event.type == pygame.QUIT:
                     state.running = False
                 elif event.type == pygame.VIDEORESIZE and not fullscreen:
@@ -1419,6 +1554,10 @@ def main() -> None:
                 state.decode_box = (box_w, box_h)
 
             try:
+                if state.privacy:
+                    # Never show (or let OBS record) anything while the phone is outside a game.
+                    while True:
+                        state.frame_queue.get_nowait()
                 rgb, frame_pts = state.frame_queue.get_nowait()
                 shown_pts = frame_pts
                 if auto_crop:
@@ -1494,28 +1633,17 @@ def main() -> None:
             if not session_active:
                 last_frame_surf = None
                 last_frame_buf = None
-                screen.fill((18, 20, 26))
-                title = font_big.render("GlobusMirror Ready (Offline & USB)", True, (240, 244, 250))
-                code_txt = font_big.render(f"Wi-Fi Code: {state.pairing_code}", True, (110, 210, 255))
-                ip_label = (
-                    f"LAN IP: {', '.join(lan_ips)}:{args.port}  |  Plug USB for instant auto-pair"
-                    if lan_ips
-                    else "Offline USB Ready — Plug USB cable or connect Wi-Fi / Hotspot"
+                draw_ready_screen(
+                    screen, fonts, state, lan_ips, args.port, pad.connected,
                 )
-                ip_txt = font_med.render(ip_label, True, (180, 190, 205))
-                hint_txt = font_small.render(
-                    "[B] Borderless [S] Stats [O] Menu | Keymapper: [F7] On/Off [F8] Aim [F9] Edit [F10] Profile",
-                    True,
-                    (130, 140, 155),
-                )
-                cx, cy = screen.get_width() // 2, screen.get_height() // 2
-                screen.blit(title, title.get_rect(center=(cx, cy - 70)))
-                screen.blit(code_txt, code_txt.get_rect(center=(cx, cy)))
-                screen.blit(ip_txt, ip_txt.get_rect(center=(cx, cy + 55)))
-                screen.blit(hint_txt, hint_txt.get_rect(center=(cx, cy + 110)))
+            elif state.privacy:
+                last_frame_surf = None
+                draw_privacy_screen(screen, fonts)
             elif last_frame_surf is not None:
                 screen.fill((0, 0, 0))
                 screen.blit(last_frame_surf, last_frame_pos)
+            else:
+                draw_center_message(screen, fonts, "Connected", "Waiting for the first picture from your phone...")
 
             if session_active:
                 keymapper.draw_overlay(screen, font_small, video_rect)
@@ -1552,6 +1680,10 @@ def main() -> None:
 
             if show_stats and session_active:
                 km_str = " | KeyMap:ON" if keymapper.enabled else ""
+                if pad.connected:
+                    km_str += " | Pad"
+                if state.transport:
+                    km_str += f" | {state.transport}"
                 aim_str = " | AIM" if keymapper.aim_lock else ""
                 lat_str = f"{state.latency_ms:.0f} ms | " if state.latency_ms > 0 else ""
                 hud = (
@@ -1563,10 +1695,12 @@ def main() -> None:
                 hud_surf = font_small.render(hud, True, (0, 255, 140), (0, 0, 0))
                 screen.blit(hud_surf, (12, 12))
 
-            if now_mono < status_until and keymapper.status_text:
-                toast = font_small.render(keymapper.status_text, True, (255, 255, 255), (0, 0, 0))
+            toast_text = pad.status_text if now_mono < pad.status_until else keymapper.status_text
+            if now_mono < status_until and toast_text:
+                toast = font_small.render(toast_text, True, (255, 255, 255), (0, 0, 0))
                 screen.blit(toast, toast.get_rect(midtop=(screen.get_width() // 2, 12)))
 
+            pad.tick(clock.get_time() / 1000.0)
             pygame.display.flip()
             if shown_pts is not None and state.clock_offset_us is not None:
                 lat_ms = (_now_us() - (shown_pts + state.clock_offset_us)) / 1000.0
