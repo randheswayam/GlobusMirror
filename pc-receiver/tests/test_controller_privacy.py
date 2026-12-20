@@ -161,6 +161,21 @@ class ControllerTest(unittest.TestCase):
         self.assertEqual(again["pad"]["start"], "g")
         self.assertEqual(again["pad_aim_speed"], 2.5)
 
+    def test_inactive_session_does_not_wake_keymapper_but_tracks_devices(self):
+        self.pad.handle_event(joy_axis(ctl.AXIS_LX, 0.9), active=False)
+        self.assertFalse(self.m.enabled)
+        self.assertEqual(self.rec.events, [])
+
+    def test_blocked_controller_resyncs_trigger_when_resumed(self):
+        self.pad.handle_event(joy_axis(ctl.AXIS_RT, 1.0))
+        self.assertTrue(self.pad.fire)
+        self.m.set_blocked(True)
+        self.pad.tick(0.016)
+        self.assertFalse(self.pad.fire)
+        self.m.set_blocked(False)
+        self.pad.handle_event(joy_axis(ctl.AXIS_RT, 1.0))
+        self.assertEqual(self.rec.actions(km.PTR_FIRE)[-1], km.INPUT_DOWN)
+
 
 class KeymapperPrivacyTest(unittest.TestCase):
     def test_blocked_sends_no_new_touches_but_lifts_held_ones(self):
@@ -174,6 +189,13 @@ class KeymapperPrivacyTest(unittest.TestCase):
         m.handle_event(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_c, mod=0), (0, 0, 100, 100))
         m.handle_event(pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=(50, 50)), (0, 0, 100, 100))
         self.assertEqual([e for e in rec.events if e[0] != km.INPUT_UP], [])
+        self.assertNotIn("c", m.held_keys)
+        self.assertFalse(m.fire_held)
+        self.assertFalse(m.aim_active)
+        m.set_blocked(False)
+        m.handle_event(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_c, mod=0), (0, 0, 100, 100))
+        self.assertIn("c", m.held_keys)
+        self.assertEqual(rec.events[-1][0], km.INPUT_DOWN)
 
 
 def _pair(port, code):
@@ -205,6 +227,9 @@ class ReceiverPrivacyTest(unittest.TestCase):
         st = self.state
         s, p = _pair(self.PORT, st.pairing_code)
         self.assertEqual(p[0], recv.PAIR_OK)
+        t, tok = recv.read_tcp_message(s)
+        self.assertEqual(t, recv.MSG_SHELL_INPUT_TOKEN)
+        self.assertEqual(tok.decode(), st.shell_token)
         self.assertTrue(self._wait(lambda: st.control_client is not None))
         self.assertEqual(st.transport, "USB")  # 127.0.0.1 = adb reverse tunnel
         st.pcm_buf.extend(b"\x01" * 100)
@@ -225,6 +250,36 @@ class ReceiverPrivacyTest(unittest.TestCase):
         t, _ = recv.read_tcp_message(s)
         self.assertEqual(t, recv.MSG_REQUEST_KEYFRAME)  # fresh picture when back in game
         s.close()
+
+
+class ShellTokenTest(unittest.TestCase):
+    def test_wrong_code_never_receives_touch_server_token(self):
+        st = recv.ReceiverState("222333", 1, 2)
+        port = 38283
+        threading.Thread(target=recv.tcp_control_loop, args=(st, port), daemon=True).start()
+        time.sleep(0.4)
+        s, p = _pair(port, "000000")
+        self.assertEqual(p[0], recv.PAIR_INVALID_CODE)
+        s.settimeout(0.5)
+        try:
+            data = s.recv(64)
+        except socket.timeout:
+            data = b""
+        self.assertEqual(data, b"")  # connection closed, no token
+        s.close()
+        st.running = False
+
+    def test_server_command_carries_token_and_rejects_odd_tokens(self):
+        cmds = []
+        orig = recv.subprocess.Popen
+        try:
+            recv.subprocess.Popen = lambda cmd, **kw: cmds.append(cmd)
+            recv._start_shell_input_server("adb", "SER", 0, "a" * 32)
+            recv._start_shell_input_server("adb", "SER", 0, "bad; rm -rf /")
+        finally:
+            recv.subprocess.Popen = orig
+        self.assertEqual(len(cmds), 1)
+        self.assertIn("ShellInputServer " + "a" * 32, cmds[0][-1])
 
 
 class UsbReplugTest(unittest.TestCase):
@@ -297,6 +352,8 @@ class ScreensRenderTest(unittest.TestCase):
         }
         st = recv.ReceiverState("123456", 1, 2)
         recv.draw_ready_screen(screen, fonts, st, ["192.168.1.5"], 27183, pad_connected=True)
+        narrow = pygame.display.set_mode((405, 720))
+        recv.draw_ready_screen(narrow, fonts, st, ["192.168.1.5", "172.17.144.1"], 27183, pad_connected=False)
         recv.draw_privacy_screen(screen, fonts)
         # privacy screen must be (almost) pure black so nothing leaks into OBS
         px = pygame.surfarray.array3d(screen)

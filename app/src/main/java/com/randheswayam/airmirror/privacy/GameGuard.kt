@@ -9,6 +9,7 @@ import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.os.Build
 import android.provider.Settings
+import java.io.File
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -30,8 +31,8 @@ import org.json.JSONObject
 object GameGuard {
 
     data class State(
-        /** Games-only mode switched on by the user. */
-        val enabled: Boolean = true,
+        /** Games-only mode switched on by the user (opt-in so normal mirroring never blacks out unexpectedly). */
+        val enabled: Boolean = false,
         /** The accessibility service is running, so the foreground app is known. */
         val detecting: Boolean = false,
         val foregroundPackage: String? = null,
@@ -50,11 +51,49 @@ object GameGuard {
     private const val KEY_ENABLED = "games_only"
 
     // System windows that pop up over a game without leaving it: keep the current state.
-    private val PASS_THROUGH_CLASSES = listOf("volume", "toast")
+    private val PASS_THROUGH_CLASSES = listOf("volume", "toast", "brightness")
+
+    // OEM floating game-booster overlays (e.g. Vivo Ultra Game Mode, Samsung Game Booster,
+    // OnePlus/OPPO Game Space) that appear on top of an active game without leaving it.
+    private val GAME_BOOSTER_OVERLAYS = setOf(
+        "com.vivo.gamemode",
+        "com.vivo.gamewatch",
+        "com.vivo.gamecube",
+        "com.samsung.android.game.gametools",
+        "com.oplus.games",
+        "com.coloros.gamespaceui",
+    )
+
+    // Popular games (including BGMI!) that omit Android's optional CATEGORY_GAME manifest tag.
+    private val KNOWN_GAME_PREFIXES = listOf(
+        "com.pubg.",
+        "com.krafton.",
+        "com.tencent.ig",
+        "com.dts.freefire",
+        "com.activision.callofduty",
+        "com.garena.game.",
+        "com.mobile.legends",
+        "com.miHoYo.",
+        "com.HoYoverse.",
+        "com.supercell.",
+        "com.riotgames.",
+        "com.roblox.",
+        "com.epicgames.",
+        "com.ea.game.",
+        "com.gameloft.",
+    )
+
+    private val GAME_ENGINE_LIBS = listOf(
+        "libUE4.so",
+        "libUnreal.so",
+        "libunity.so",
+        "libcocos2dcpp.so",
+        "libgodot_android.so",
+    )
 
     fun init(context: Context) {
         val p = prefs(context)
-        _state.update { it.copy(enabled = p.getBoolean(KEY_ENABLED, true)) }
+        _state.update { it.copy(enabled = p.getBoolean(KEY_ENABLED, false)) }
     }
 
     fun setEnabled(context: Context, enabled: Boolean) {
@@ -92,8 +131,10 @@ object GameGuard {
         // The on-screen keyboard opens inside the game.
         val ime = Settings.Secure.getString(context.contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD)
         if (ime != null && ime.substringBefore('/') == pkg) return true
+        if (_state.value.foregroundIsGame && pkg in GAME_BOOSTER_OVERLAYS) return true
         val cls = className?.lowercase().orEmpty()
-        if (pkg == "com.android.systemui" && PASS_THROUGH_CLASSES.any { cls.contains(it.lowercase()) }) return true
+        if (pkg == "com.android.systemui" && PASS_THROUGH_CLASSES.any { cls.contains(it) }) return true
+        if (pkg == "android" && cls.contains("toast")) return true
         return false
     }
 
@@ -106,13 +147,21 @@ object GameGuard {
 
     @Suppress("DEPRECATION")
     fun isAutoDetectedGame(context: Context, pkg: String): Boolean {
+        if (KNOWN_GAME_PREFIXES.any { pkg.startsWith(it, ignoreCase = true) }) return true
         val info = try {
             context.packageManager.getApplicationInfo(pkg, 0)
         } catch (_: PackageManager.NameNotFoundException) {
             return false
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && info.category == ApplicationInfo.CATEGORY_GAME) return true
-        return (info.flags and ApplicationInfo.FLAG_IS_GAME) != 0
+        if ((info.flags and ApplicationInfo.FLAG_IS_GAME) != 0) return true
+        // Detect Unreal Engine / Unity / Cocos / Godot games (like BGMI) even when CATEGORY_GAME is unset
+        val libDir = info.nativeLibraryDir
+        if (!libDir.isNullOrBlank()) {
+            val dir = File(libDir)
+            if (GAME_ENGINE_LIBS.any { File(dir, it).exists() }) return true
+        }
+        return false
     }
 
     fun setGame(context: Context, pkg: String, isGame: Boolean) {

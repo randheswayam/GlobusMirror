@@ -3,9 +3,11 @@
 
 package com.randheswayam.airmirror
 
+import com.randheswayam.airmirror.privacy.GameGuard
 import com.randheswayam.airmirror.protocol.AirMirrorProtocol
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
@@ -101,5 +103,13 @@ class ProtocolTest {
         assertEquals(true, AirMirrorProtocol.parsePrivacyPayload(AirMirrorProtocol.buildPrivacyPayload(true)))
         assertEquals(false, AirMirrorProtocol.parsePrivacyPayload(AirMirrorProtocol.buildPrivacyPayload(false)))
         assertEquals(false, AirMirrorProtocol.parsePrivacyPayload(ByteArray(0)))
+    }
+
+    @Test
+    fun gameGuardStatePrivacyRules() {
+        assertFalse(GameGuard.State(enabled = true, detecting = false, foregroundIsGame = false).isPrivate)
+        assertTrue(GameGuard.State(enabled = true, detecting = true, foregroundIsGame = false).isPrivate)
+        assertFalse(GameGuard.State(enabled = true, detecting = true, foregroundIsGame = true).isPrivate)
+        assertFalse(GameGuard.State(enabled = false, detecting = true, foregroundIsGame = false).isPrivate)
     }
 }

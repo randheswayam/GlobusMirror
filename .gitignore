@@ -49,3 +49,4 @@ paired_devices.json
 
 # Developer script logs
 tools/dev/logs/
+tools/dev/*.apk

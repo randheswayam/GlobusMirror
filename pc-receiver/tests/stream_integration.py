@@ -31,7 +31,12 @@ ok(R._preset_index_from_dimensions(1600,720)==0 and R._preset_index_from_dimensi
 def pair(code,name="Phone"):
     s=socket.create_connection(("127.0.0.1",CP)); cb=code.encode(); nb=name.encode()
     R.write_tcp_message(s,R.MSG_PAIR_REQUEST,struct.pack(">I",len(cb))+cb+struct.pack(">I",len(nb))+nb)
-    t,p=R.read_tcp_message(s); return s,p
+    t,p=R.read_tcp_message(s)
+    if p[:1]==bytes([R.PAIR_OK]):
+        # A successful pair is followed by the secret for the phone's USB touch server.
+        tt,tp=R.read_tcp_message(s)
+        ok(tt==R.MSG_SHELL_INPUT_TOKEN and tp.decode()==st.shell_token and len(tp)==32, "touch-server token sent only after a successful pair")
+    return s,p
 # 1 brute-force rotation
 for i in range(5):
     s,p=pair("000000"); ok(p[0]==R.PAIR_INVALID_CODE, f"wrong code #{i+1} rejected") if i in (0,4) else None; s.close()

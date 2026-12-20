@@ -1,6 +1,6 @@
 @echo off
-rem GlobusMirror: run the Android unit tests, build the debug APK and install it on the
-rem USB-connected phone. Everything is written to tools\dev\logs\build.log.
+rem GlobusMirror: run the Android unit tests, build the debug APK, then install it on the
+rem USB-connected phone (via 5_install_only.bat). Build log: tools\dev\logs\build.log
 call "%~dp0_env.bat"
 cd /d "%ROOT%"
 echo Building and testing... (log: tools\dev\logs\build.log)
@@ -15,17 +15,5 @@ if errorlevel 1 (
   exit /b 1
 )
 echo BUILD_RESULT=OK >> "%LOGS%\build.log"
-echo === adb devices === >> "%LOGS%\build.log"
-"%ADB%" devices -l >> "%LOGS%\build.log" 2>&1
-echo === install === >> "%LOGS%\build.log"
-"%ADB%" install -r -d "app\build\outputs\apk\debug\app-debug.apk" >> "%LOGS%\build.log" 2>&1
-if errorlevel 1 (
-  echo INSTALL_RESULT=FAILED >> "%LOGS%\build.log"
-  echo Install FAILED: is the phone plugged in with USB debugging allowed?
-) else (
-  echo INSTALL_RESULT=OK >> "%LOGS%\build.log"
-  echo Installed GlobusMirror on the phone.
-)
-"%ADB%" shell getprop ro.product.model >> "%LOGS%\build.log" 2>&1
-"%ADB%" shell getprop ro.build.version.release >> "%LOGS%\build.log" 2>&1
-pause
+echo Build and tests OK.
+call "%~dp05_install_only.bat"

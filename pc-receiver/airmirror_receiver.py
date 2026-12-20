@@ -55,6 +55,7 @@ MSG_STOP_STREAM = 0x06
 MSG_INPUT_EVENT = 0x07
 MSG_REMOTE_SETTINGS = 0x08
 MSG_REQUEST_KEYFRAME = 0x09
+MSG_SHELL_INPUT_TOKEN = 0x0B  # PC -> phone: secret for the PC-started touch server (USB)
 MSG_PRIVACY = 0x0A  # phone -> PC: 1 = a non-game app is in front (show black), 0 = back in game
 
 PAIR_OK = 0x00
@@ -237,6 +238,9 @@ class ReceiverState:
         self.transport: str = ""  # "USB" or "Wi-Fi" while connected
         self.adb_path: Optional[str] = None
         self.usb_devices: int = 0
+        # Secret for the phone-side ShellInputServer. Only the paired GlobusMirror app receives it
+        # (over this authenticated control connection), so no other phone app can inject touches.
+        self.shell_token: str = secrets.token_hex(16)
         self._last_keyframe_request: float = 0.0
 
     def accepts_udp_from(self, ip: str) -> bool:
@@ -392,12 +396,20 @@ def stop_mdns_advertiser(zc: Optional[Zeroconf]) -> None:
         pass
 
 
+def _bind_server_socket(sock: socket.socket, addr: Tuple[str, int]) -> None:
+    """Use SO_EXCLUSIVEADDRUSE on Windows so a second receiver instance cannot hijack active ports."""
+    if sys.platform == "win32" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+    else:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind(addr)
+
+
 def udp_discovery_loop(state: ReceiverState, control_port: int) -> None:
     """100% offline LAN / Mobile Hotspot / USB-tether UDP broadcast discovery responder."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
-        sock.bind(("0.0.0.0", control_port))
+        _bind_server_socket(sock, ("0.0.0.0", control_port))
     except OSError as exc:
         print(f"[Discovery] UDP port {control_port} unavailable: {exc}")
         sock.close()
@@ -423,8 +435,7 @@ def udp_discovery_loop(state: ReceiverState, control_port: int) -> None:
 
 def tcp_control_loop(state: ReceiverState, control_port: int) -> None:
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    server.bind(("0.0.0.0", control_port))
+    _bind_server_socket(server, ("0.0.0.0", control_port))
     server.listen(8)
     server.settimeout(1.0)
     print(f"[TCP] Control server listening on port {control_port}")
@@ -503,6 +514,8 @@ def handle_control_client(state: ReceiverState, client: socket.socket, addr: Tup
                 state.last_client_ip = addr[0]
             state.explicit_stop = False
             state.transport = "USB" if addr[0] == "127.0.0.1" else "Wi-Fi"
+            if old_client is None:
+                state.privacy = False
 
         if old_client is not None:
             try:
@@ -526,6 +539,9 @@ def handle_control_client(state: ReceiverState, client: socket.socket, addr: Tup
             lan_ip,
         )
         write_tcp_message(client, MSG_PAIR_RESPONSE, resp)
+        # Unlock the phone's USB touch server for this (paired) app only.
+        with state.control_send_lock:
+            write_tcp_message(client, MSG_SHELL_INPUT_TOKEN, state.shell_token.encode("ascii"))
         client.settimeout(None)
 
         while state.running:
@@ -729,9 +745,8 @@ def _push_frame(state: ReceiverState, rgb: np.ndarray, pts_us: Optional[int]) ->
 
 def udp_video_loop(state: ReceiverState) -> None:
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8 * 1024 * 1024)
-    sock.bind(("0.0.0.0", state.video_port))
+    _bind_server_socket(sock, ("0.0.0.0", state.video_port))
     sock.settimeout(0.5)
     print(f"[UDP] Video receiver listening on port {state.video_port}")
 
@@ -837,9 +852,8 @@ def udp_audio_loop(state: ReceiverState) -> None:
         return
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 512 * 1024)
-    sock.bind(("0.0.0.0", state.audio_port))
+    _bind_server_socket(sock, ("0.0.0.0", state.audio_port))
     sock.settimeout(0.5)
 
     reassembler = UdpFrameReassembler(max_pending=8)
@@ -937,6 +951,32 @@ def find_adb_executable() -> Optional[str]:
     return None
 
 
+def _start_shell_input_server(adb: str, serial: str, creation_flags: int, token: str) -> None:
+    """Start scrcpy-style ShellInputServer (UID 2000) on phone loopback 127.0.0.1:27186 for BGMI multi-touch.
+
+    The server only accepts clients that present `token`; the receiver gives that token to the
+    paired GlobusMirror app over the control connection.
+    """
+    if not token.isalnum():
+        return
+    shell_cmd = (
+        "p=$(pm path --user 0 com.randheswayam.airmirror 2>/dev/null | head -n 1 | cut -d: -f2); "
+        "[ -z \"$p\" ] && p=$(pm path com.randheswayam.airmirror 2>/dev/null | head -n 1 | cut -d: -f2); "
+        "if [ -n \"$p\" ]; then "
+        f"CLASSPATH=\"$p\" nohup app_process / com.randheswayam.airmirror.input.ShellInputServer {token} >/dev/null 2>&1 & "
+        "fi"
+    )
+    try:
+        subprocess.Popen(
+            [adb, "-s", serial, "shell", shell_cmd],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=creation_flags,
+        )
+    except Exception:
+        pass
+
+
 def _provision_usb_device(
     adb: str,
     serial: str,
@@ -1015,6 +1055,7 @@ def usb_adb_watcher(state: ReceiverState, control_port: int, video_port: int) ->
                         creationflags=creation_flags,
                     )
                 if serial not in last_devices:
+                    _start_shell_input_server(adb, serial, creation_flags, state.shell_token)
                     busy = state.connected_device is not None or (
                         not state.explicit_stop and time.monotonic() - state.last_disconnect_mono < 10.0
                     )
@@ -1038,8 +1079,7 @@ def usb_adb_watcher(state: ReceiverState, control_port: int, video_port: int) ->
 def tcp_media_loop(state: ReceiverState) -> None:
     """Receives video & audio over TCP (used automatically when USB adb reverse is active)."""
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    server.bind(("127.0.0.1", state.video_port))
+    _bind_server_socket(server, ("127.0.0.1", state.video_port))
     server.listen(8)
     server.settimeout(1.0)
     print(f"[TCP] USB Media server listening on 127.0.0.1:{state.video_port}")
@@ -1125,6 +1165,20 @@ def _card(screen: pygame.Surface, rect: pygame.Rect) -> None:
     pygame.draw.rect(screen, CARD, rect, border_radius=14)
 
 
+def _fit_text(font: pygame.font.Font, text: str, max_w: int) -> str:
+    if max_w <= 0 or font.size(text)[0] <= max_w:
+        return text
+    ell = "..."
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if font.size(text[:mid] + ell)[0] <= max_w:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo] + ell
+
+
 def draw_ready_screen(screen, fonts, state: "ReceiverState", lan_ips, port: int, pad_connected: bool) -> None:
     """Waiting screen: pairing code plus the status of each way to connect."""
     screen.fill(BG)
@@ -1133,7 +1187,12 @@ def draw_ready_screen(screen, fonts, state: "ReceiverState", lan_ips, port: int,
     y = max(24, sh // 2 - 230)
     title = fonts["title"].render("GlobusMirror", True, (240, 244, 250))
     screen.blit(title, title.get_rect(midtop=(cx, y)))
-    sub = fonts["body"].render("Low-latency game mirroring. Open GlobusMirror on your phone to connect.", True, MUTED)
+    sub_text = _fit_text(
+        fonts["body"],
+        "Low-latency game mirroring. Open GlobusMirror on your phone to connect.",
+        sw - 32,
+    )
+    sub = fonts["body"].render(sub_text, True, MUTED)
     screen.blit(sub, sub.get_rect(midtop=(cx, y + 52)))
 
     code_card = pygame.Rect(0, 0, min(520, sw - 40), 130)
@@ -1163,18 +1222,22 @@ def draw_ready_screen(screen, fonts, state: "ReceiverState", lan_ips, port: int,
     status_card.midtop = (cx, code_card.bottom + 18)
     _card(screen, status_card)
     ry = status_card.top + 16
+    text_x = status_card.left + min(150, max(110, status_card.width // 4))
+    max_text_w = max(40, status_card.right - text_x - 16)
     for name, text, color in rows:
         pygame.draw.circle(screen, color, (status_card.left + 26, ry + 11), 6)
         n = fonts["label"].render(name.upper(), True, (230, 234, 240))
         screen.blit(n, (status_card.left + 42, ry + 2))
-        t = fonts["body"].render(text, True, MUTED)
-        screen.blit(t, (status_card.left + 150, ry))
+        t = fonts["body"].render(_fit_text(fonts["body"], text, max_text_w), True, MUTED)
+        screen.blit(t, (text_x, ry))
         ry += 34
 
-    hint = fonts["small"].render(
+    hint_str = _fit_text(
+        fonts["small"],
         "Ctrl+O menu | Ctrl+S stats | B borderless for OBS | F7 keymapper | F8 aim | F9 edit | F10 profile",
-        True, (110, 120, 135),
+        sw - 24,
     )
+    hint = fonts["small"].render(hint_str, True, (110, 120, 135))
     screen.blit(hint, hint.get_rect(midtop=(cx, status_card.bottom + 16)))
 
 
@@ -1184,7 +1247,11 @@ def draw_privacy_screen(screen, fonts) -> None:
     sw, sh = screen.get_size()
     t = fonts["body"].render("Paused for privacy", True, (200, 205, 215))
     screen.blit(t, t.get_rect(center=(sw // 2, sh // 2 - 14)))
-    s2 = fonts["small"].render("Stream resumes when you return to your game", True, (110, 115, 125))
+    s2 = fonts["small"].render(
+        "Stream resumes when you return to your game (or allow it in Manage games)",
+        True,
+        (105, 110, 120),
+    )
     screen.blit(s2, s2.get_rect(center=(sw // 2, sh // 2 + 16)))
 
 
@@ -1207,6 +1274,15 @@ def main() -> None:
     args = parser.parse_args()
     if args.gpu:
         _HWACCEL["on"] = True
+
+    # Ensure no older GlobusMirror / python receiver process is already holding the control port.
+    try:
+        probe_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        _bind_server_socket(probe_sock, ("0.0.0.0", args.port))
+        probe_sock.close()
+    except OSError:
+        print(f"[Error] Port {args.port} is already in use by another GlobusMirror window. Close the other window first.")
+        return
 
     pairing_code = f"{secrets.randbelow(1_000_000):06d}"
     lan_ips = get_lan_ips()
@@ -1255,6 +1331,13 @@ def main() -> None:
     pending_crop_rect: Optional[Tuple[float, float, float, float]] = None
     pending_crop_count = 0
     status_until = 0.0
+    last_pad_toast_until = 0.0
+    toast_text = ""
+
+    def show_km_toast(duration: float = 2.5) -> None:
+        nonlocal status_until, toast_text
+        status_until = time.monotonic() + duration
+        toast_text = keymapper.status_text
 
     def apply_quality_preset(idx: int) -> None:
         nonlocal quality_idx, res_idx, fps_val, bitrate_mbps
@@ -1301,6 +1384,17 @@ def main() -> None:
     def toggle_stats() -> None:
         nonlocal show_stats
         show_stats = not show_stats
+
+    def toggle_audio() -> None:
+        state.audio_enabled = not state.audio_enabled
+        state.send_remote_settings(res_idx, fps_val, bitrate_mbps, audio_enabled=state.audio_enabled)
+
+    def cycle_profile() -> None:
+        keymapper.next_profile()
+        show_km_toast()
+
+    def toggle_hints() -> None:
+        keymapper.show_hints = not keymapper.show_hints
 
     def fit_window_size(src_w: int, src_h: int) -> Tuple[int, int]:
         is_landscape = src_w >= src_h
@@ -1439,9 +1533,11 @@ def main() -> None:
             for event in pygame.event.get():
                 hotkey = None
                 ctrl = bool(getattr(event, "mod", 0) & pygame.KMOD_CTRL)
-                if pad.handle_event(event):
-                    if pad.status_text:
+                if pad.handle_event(event, active=session_active):
+                    if pad.status_text and pad.status_until > last_pad_toast_until:
+                        last_pad_toast_until = pad.status_until
                         status_until = max(status_until, pad.status_until)
+                        toast_text = pad.status_text
                     continue
                 if event.type == pygame.QUIT:
                     state.running = False
@@ -1457,7 +1553,7 @@ def main() -> None:
                     continue
                 elif event.type == pygame.KEYDOWN and event.key == pygame.K_F7:
                     keymapper.toggle_enabled()
-                    status_until = now_mono + 2.5
+                    show_km_toast()
                 elif event.type == pygame.KEYDOWN and event.key == pygame.K_F8:
                     if not keymapper.enabled:
                         keymapper.toggle_enabled()
@@ -1466,7 +1562,7 @@ def main() -> None:
                     keymapper.toggle_edit_mode()
                 elif event.type == pygame.KEYDOWN and event.key == pygame.K_F10:
                     keymapper.next_profile()
-                    status_until = now_mono + 2.5
+                    show_km_toast()
                 elif event.type == pygame.KEYDOWN and event.key == pygame.K_F11:
                     fullscreen = not fullscreen
                     screen = create_window(win_w, win_h)
@@ -1495,13 +1591,13 @@ def main() -> None:
                     side_menu.open = not side_menu.open
                 elif hotkey == pygame.K_k:
                     keymapper.toggle_enabled()
-                    status_until = now_mono + 2.5
+                    show_km_toast()
                 elif hotkey == pygame.K_UP and ctrl:
                     keymapper.adjust_sensitivity(1.15)
-                    status_until = now_mono + 2.5
+                    show_km_toast()
                 elif hotkey == pygame.K_DOWN and ctrl:
                     keymapper.adjust_sensitivity(1 / 1.15)
-                    status_until = now_mono + 2.5
+                    show_km_toast()
                 elif hotkey == pygame.K_b:
                     borderless = not borderless
                     fullscreen = False
@@ -1646,7 +1742,7 @@ def main() -> None:
                 draw_center_message(screen, fonts, "Connected", "Waiting for the first picture from your phone...")
 
             if session_active:
-                keymapper.draw_overlay(screen, font_small, video_rect)
+                keymapper.draw_overlay(screen, font_small, video_rect, borderless=borderless)
 
             side_menu.draw(
                 screen,
@@ -1662,6 +1758,9 @@ def main() -> None:
                 edit_mode=keymapper.edit_mode,
                 auto_crop=auto_crop,
                 show_stats=show_stats,
+                show_hints=keymapper.show_hints,
+                audio_on=state.audio_enabled,
+                profile_label=f"P{keymapper.profile_idx} [F10]",
                 on_select_quality=apply_quality_preset,
                 on_select_res=apply_res,
                 on_select_fps=apply_fps,
@@ -1672,10 +1771,13 @@ def main() -> None:
                     keymapper.set_aim_lock(not keymapper.aim_lock),
                 ),
                 on_toggle_edit=keymapper.toggle_edit_mode,
+                on_toggle_hints=toggle_hints,
+                on_next_profile=cycle_profile,
                 on_toggle_borderless=toggle_borderless,
                 on_rotate=rotate_90,
                 on_toggle_crop=toggle_crop,
                 on_toggle_stats=toggle_stats,
+                on_toggle_audio=toggle_audio,
             )
 
             if show_stats and session_active:
@@ -1695,7 +1797,6 @@ def main() -> None:
                 hud_surf = font_small.render(hud, True, (0, 255, 140), (0, 0, 0))
                 screen.blit(hud_surf, (12, 12))
 
-            toast_text = pad.status_text if now_mono < pad.status_until else keymapper.status_text
             if now_mono < status_until and toast_text:
                 toast = font_small.render(toast_text, True, (255, 255, 255), (0, 0, 0))
                 screen.blit(toast, toast.get_rect(midtop=(screen.get_width() // 2, 12)))

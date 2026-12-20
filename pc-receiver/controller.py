@@ -72,7 +72,7 @@ class ControllerInput:
 
     def __init__(self, keymapper) -> None:
         self.km = keymapper
-        self.axes: Dict[int, float] = {}
+        self.axes: Dict[int, Dict[int, float]] = {}
         self.devices: Dict[int, object] = {}  # instance id -> Controller or Joystick
         self.game_controllers: set = set()  # instance ids handled by the GameController API
         self.fire = False
@@ -127,10 +127,20 @@ class ControllerInput:
     def _close(self, instance_id: int) -> None:
         dev = self.devices.pop(instance_id, None)
         self.game_controllers.discard(instance_id)
+        self.axes.pop(instance_id, None)
         if dev is None:
             return
         self.release()
         self._toast("Controller disconnected")
+
+    def _sync_inactive(self) -> None:
+        """Keep cached trigger/aim state aligned when KeyMapper releases or blocks input."""
+        if self.fire:
+            self.fire = False
+        if self.ads:
+            self.ads = False
+        if self.pad_aiming:
+            self.pad_aiming = False
 
     def release(self) -> None:
         """Lift everything the controller was holding."""
@@ -150,7 +160,7 @@ class ControllerInput:
                 self.km.press_binding(target, False)
 
     # ------------------------------------------------------------------ events
-    def handle_event(self, event) -> bool:
+    def handle_event(self, event, active: bool = True) -> bool:
         """Returns True if the event came from a controller."""
         et = event.type
         if et == pygame.JOYDEVICEADDED:
@@ -175,15 +185,26 @@ class ControllerInput:
         iid = getattr(event, "instance_id", getattr(event, "which", None))
         if is_joy_evt and iid in self.game_controllers:
             return True  # same device already reports through the GameController API
+        if not active:
+            self._sync_inactive()
+            return True
+        if self.km.blocked:
+            self._sync_inactive()
+            return True
 
         self._wake_keymapper()
+        if not self.km.enabled or self.km.edit_mode:
+            self._sync_inactive()
+
+        dev_key = 0 if iid is None else iid
+        dev_axes = self.axes.setdefault(dev_key, {})
 
         if et in (getattr(pygame, "CONTROLLERAXISMOTION", -1), pygame.JOYAXISMOTION):
-            self.axes[event.axis] = normalize_axis(event.value)
+            dev_axes[event.axis] = normalize_axis(event.value)
             if event.axis in (AXIS_LT, AXIS_RT):
-                self._update_triggers(from_joystick=is_joy_evt)
+                self._update_triggers(dev_axes, from_joystick=is_joy_evt)
             elif event.axis in (AXIS_LX, AXIS_LY):
-                self._update_stick()
+                self._update_stick(dev_axes)
             return True
 
         if et == pygame.JOYHATMOTION:
@@ -203,17 +224,17 @@ class ControllerInput:
             self.km.toggle_enabled()
             self._toast(f"Controller mode ON ({self.km.profile_name})")
 
-    def _update_stick(self) -> None:
-        if not self.km.enabled:
+    def _update_stick(self, dev_axes: Dict[int, float]) -> None:
+        if not self.km.enabled or self.km.edit_mode or self.km.blocked:
             return
-        x, y = radial_deadzone(self.axes.get(AXIS_LX, 0.0), self.axes.get(AXIS_LY, 0.0), STICK_DEADZONE)
+        x, y = radial_deadzone(dev_axes.get(AXIS_LX, 0.0), dev_axes.get(AXIS_LY, 0.0), STICK_DEADZONE)
         self.km.set_stick(x, y)
 
-    def _update_triggers(self, from_joystick: bool) -> None:
-        if not self.km.enabled:
+    def _update_triggers(self, dev_axes: Dict[int, float], from_joystick: bool) -> None:
+        if not self.km.enabled or self.km.edit_mode or self.km.blocked:
             return
-        rt = normalize_trigger(self.axes.get(AXIS_RT, -1.0 if from_joystick else 0.0), from_joystick)
-        lt = normalize_trigger(self.axes.get(AXIS_LT, -1.0 if from_joystick else 0.0), from_joystick)
+        rt = normalize_trigger(dev_axes.get(AXIS_RT, -1.0 if from_joystick else 0.0), from_joystick)
+        lt = normalize_trigger(dev_axes.get(AXIS_LT, -1.0 if from_joystick else 0.0), from_joystick)
         fire = rt > (TRIGGER_OFF if self.fire else TRIGGER_ON)
         ads = lt > (TRIGGER_OFF if self.ads else TRIGGER_ON)
         if fire != self.fire:
@@ -226,10 +247,17 @@ class ControllerInput:
     # ------------------------------------------------------------------ per frame
     def tick(self, dt: float, now: Optional[float] = None) -> None:
         """Called every frame: the right stick turns the camera continuously while held."""
-        if not self.devices or not self.km.enabled or self.km.edit_mode:
+        if not self.devices or not self.km.enabled or self.km.edit_mode or self.km.blocked:
+            self._sync_inactive()
             return
         now = time.monotonic() if now is None else now
-        rx, ry = radial_deadzone(self.axes.get(AXIS_RX, 0.0), self.axes.get(AXIS_RY, 0.0), AIM_DEADZONE)
+        # Pick the first controller with non-zero right-stick deflection so multiple pads don't fight.
+        rx, ry = 0.0, 0.0
+        for dev_axes in self.axes.values():
+            cx, cy = radial_deadzone(dev_axes.get(AXIS_RX, 0.0), dev_axes.get(AXIS_RY, 0.0), AIM_DEADZONE)
+            if cx or cy:
+                rx, ry = cx, cy
+                break
         if rx or ry:
             mag = math.hypot(rx, ry)
             # Response curve: speed grows with tilt^1.6, so small tilts give fine aim.

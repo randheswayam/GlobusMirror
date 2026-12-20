@@ -7,7 +7,7 @@ Aspect Ratio (Auto/16:9/4:3), KeyMapper, and Window options while mirroring.
 """
 
 from dataclasses import dataclass
-from typing import Callable, List, Tuple
+from typing import Callable, List, Optional, Tuple
 
 import pygame
 
@@ -58,6 +58,9 @@ class SideMenu:
         edit_mode: bool,
         auto_crop: bool,
         show_stats: bool,
+        show_hints: bool = True,
+        audio_on: bool = True,
+        profile_label: str = "Profile [F10]",
         on_select_quality: Callable[[int], None],
         on_select_res: Callable[[int], None],
         on_select_fps: Callable[[int], None],
@@ -65,10 +68,13 @@ class SideMenu:
         on_toggle_keymap: Callable[[], None],
         on_toggle_aim: Callable[[], None],
         on_toggle_edit: Callable[[], None],
+        on_toggle_hints: Optional[Callable[[], None]] = None,
+        on_next_profile: Optional[Callable[[], None]] = None,
         on_toggle_borderless: Callable[[], None],
         on_rotate: Callable[[], None],
         on_toggle_crop: Callable[[], None],
         on_toggle_stats: Callable[[], None],
+        on_toggle_audio: Optional[Callable[[], None]] = None,
     ) -> None:
         self._actions.clear()
         sw, sh = screen.get_size()
@@ -154,14 +160,20 @@ class SideMenu:
             ("4:3", aspect_mode == "4:3", lambda: on_select_aspect("4:3")),
         ])
 
-        add_header("KeyMapper (BlueStacks)")
+        add_header("Controls (Keys & Pad)")
         add_row([
             ("KeyMap" if not keymap_on else "KeyMap ON", keymap_on, on_toggle_keymap),
             ("Aim [F8]", aim_lock, on_toggle_aim),
         ])
-        add_row([
-            ("Edit Keys [F9]", edit_mode, on_toggle_edit),
-        ])
+        if on_next_profile is not None:
+            add_row([
+                ("Edit [F9]", edit_mode, on_toggle_edit),
+                (profile_label, False, on_next_profile),
+            ])
+        else:
+            add_row([
+                ("Edit Keys [F9]", edit_mode, on_toggle_edit),
+            ])
 
         add_header("Window & OBS")
         add_row([
@@ -172,3 +184,8 @@ class SideMenu:
             ("Auto-Crop", auto_crop, on_toggle_crop),
             ("Stats HUD", show_stats, on_toggle_stats),
         ])
+        if on_toggle_audio is not None:
+            btns = [("Audio ON" if audio_on else "Audio OFF", audio_on, on_toggle_audio)]
+            if on_toggle_hints is not None:
+                btns.append(("Key Hints", show_hints, on_toggle_hints))
+            add_row(btns)

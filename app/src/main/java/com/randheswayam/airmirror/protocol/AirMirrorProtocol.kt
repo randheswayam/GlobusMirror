@@ -28,6 +28,8 @@ object AirMirrorProtocol {
     const val MSG_REQUEST_KEYFRAME: Byte = 0x09
     /** Phone -> PC, 1 byte: 1 = a non-game app is in front (PC shows black, mutes, sends no input), 0 = game. */
     const val MSG_PRIVACY: Byte = 0x0A
+    /** PC -> phone: secret that unlocks the local ShellInputServer for this app only (UTF-8). */
+    const val MSG_SHELL_INPUT_TOKEN: Byte = 0x0B
 
     // Input actions (PC -> Android)
     const val INPUT_ACTION_DOWN: Byte = 0

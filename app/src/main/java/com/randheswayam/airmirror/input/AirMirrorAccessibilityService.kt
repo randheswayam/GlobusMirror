@@ -6,6 +6,7 @@ package com.randheswayam.airmirror.input
 import com.randheswayam.airmirror.privacy.GameGuard
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.ComponentName
 import android.content.Context
 import android.graphics.Path
 import android.hardware.display.DisplayManager
@@ -15,6 +16,7 @@ import android.os.Looper
 import android.provider.Settings
 import android.util.Log
 import android.view.Display
+import android.view.Surface
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import com.randheswayam.airmirror.protocol.AirMirrorProtocol
@@ -49,6 +51,11 @@ class AirMirrorAccessibilityService : AccessibilityService() {
         instance = this
         GameGuard.init(this)
         GameGuard.setDetecting(true)
+        runCatching {
+            rootInActiveWindow?.packageName?.toString()?.let { pkg ->
+                GameGuard.onWindowChanged(this, pkg, null)
+            }
+        }
         Log.i(TAG, "AirMirrorAccessibilityService connected")
     }
 
@@ -207,23 +214,24 @@ class AirMirrorAccessibilityService : AccessibilityService() {
     }
 
     private fun getScreenSize(): Pair<Int, Int> {
-        val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val b = wm.currentWindowMetrics.bounds
-            b.width() to b.height()
-        } else {
-            val dm = resources.displayMetrics
-            val dmMgr = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
-            val d = dmMgr.getDisplay(Display.DEFAULT_DISPLAY)
-            if (d != null) {
-                val p = android.graphics.Point()
-                @Suppress("DEPRECATION")
-                d.getRealSize(p)
-                p.x to p.y
+        val dmMgr = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+        val d = dmMgr.getDisplay(Display.DEFAULT_DISPLAY)
+        if (d != null) {
+            val p = android.graphics.Point()
+            @Suppress("DEPRECATION")
+            d.getRealSize(p)
+            val rot = d.rotation
+            val longSide = maxOf(p.x, p.y)
+            val shortSide = minOf(p.x, p.y)
+            // Always match active display orientation (e.g. 2750x1260 in BGMI landscape)
+            return if (rot == Surface.ROTATION_90 || rot == Surface.ROTATION_270) {
+                longSide to shortSide
             } else {
-                dm.widthPixels to dm.heightPixels
+                shortSide to longSide
             }
         }
+        val dm = resources.displayMetrics
+        return dm.widthPixels to dm.heightPixels
     }
 
     companion object {
@@ -241,8 +249,10 @@ class AirMirrorAccessibilityService : AccessibilityService() {
                 context.contentResolver,
                 Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
             ) ?: return false
-            val target = "${context.packageName}/${AirMirrorAccessibilityService::class.java.name}"
-            return enabledServices.split(':').any { it.equals(target, ignoreCase = true) }
+            val expected = ComponentName(context, AirMirrorAccessibilityService::class.java)
+            return enabledServices.split(':').any { entry ->
+                ComponentName.unflattenFromString(entry.trim()) == expected
+            }
         }
     }
 }

@@ -41,20 +41,25 @@ LEGACY_KEYMAP_FILE = CONFIG_DIR / "keymap.json"
 PROFILE_COUNT = 5
 
 DEFAULT_KEYMAP = {
-    "dpad": {"cx": 0.16, "cy": 0.72, "radius": 0.08},
-    "aim": {"cx": 0.68, "cy": 0.45, "sensitivity": 0.0022},
-    "fire": {"x": 0.87, "y": 0.72},
-    "ads": {"x": 0.90, "y": 0.46},
+    "dpad": {"cx": 0.16, "cy": 0.73, "radius": 0.09},
+    "aim": {"cx": 0.68, "cy": 0.46, "sensitivity": 0.0022},
+    "fire": {"x": 0.86, "y": 0.72},
+    "ads": {"x": 0.93, "y": 0.55},
     "keys": {
-        "space": {"x": 0.91, "y": 0.60, "label": "SPACE"},
-        "c": {"x": 0.83, "y": 0.84, "label": "C"},
-        "z": {"x": 0.92, "y": 0.86, "label": "Z"},
-        "r": {"x": 0.76, "y": 0.86, "label": "R"},
-        "e": {"x": 0.68, "y": 0.56, "label": "E"},
+        "space": {"x": 0.94, "y": 0.72, "label": "SPACE"},
+        "c": {"x": 0.84, "y": 0.89, "label": "C"},
+        "z": {"x": 0.93, "y": 0.90, "label": "Z"},
+        "r": {"x": 0.76, "y": 0.89, "label": "R"},
+        "f": {"x": 0.70, "y": 0.52, "label": "F"},
+        "q": {"x": 0.24, "y": 0.50, "label": "Q"},
+        "e": {"x": 0.31, "y": 0.50, "label": "E"},
+        "left shift": {"x": 0.16, "y": 0.54, "label": "SHIFT"},
         "1": {"x": 0.44, "y": 0.88, "label": "1"},
-        "2": {"x": 0.56, "y": 0.88, "label": "2"},
-        "tab": {"x": 0.12, "y": 0.88, "label": "TAB"},
+        "2": {"x": 0.55, "y": 0.88, "label": "2"},
+        "3": {"x": 0.50, "y": 0.79, "label": "3"},
         "g": {"x": 0.66, "y": 0.88, "label": "G"},
+        "tab": {"x": 0.10, "y": 0.90, "label": "TAB"},
+        "m": {"x": 0.94, "y": 0.15, "label": "M"},
     },
     # Controller button -> name of a binding in "keys" (it presses the same screen spot).
     "pad": {
@@ -106,6 +111,7 @@ class KeyMapper:
         self.enabled = False
         self.edit_mode = False
         self.aim_lock = False
+        self.show_hints = True
         # Set by the receiver: view (window) <-> phone coordinates, aware of rotate/crop.
         self.view_to_phone: Mapper = _identity
         self.phone_to_view: Mapper = _identity
@@ -329,6 +335,8 @@ class KeyMapper:
                 self.send_input(INPUT_UP, PTR_DPAD, dpad["cx"], dpad["cy"])
                 self.dpad_active = False
             return
+        if self.blocked:
+            return
         length = math.hypot(dx, dy)
         reach = dpad["radius"] * magnitude
         nx = max(0.01, min(0.99, dpad["cx"] + (dx / length) * reach))
@@ -361,6 +369,8 @@ class KeyMapper:
         # Mouse acts as a finger when aim lock is off
         if not self.enabled or not self.aim_lock:
             if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                if self.blocked:
+                    return True
                 nx, ny = to_phone(*event.pos)
                 self.mouse_touch_active = True
                 self.send_input(INPUT_DOWN, PTR_MOUSE, nx, ny)
@@ -409,6 +419,8 @@ class KeyMapper:
     # Used by the mouse (aim lock) and by game controllers.
     def aim_move(self, dx: float, dy: float) -> None:
         """Move the look finger by (dx, dy) in phone-normalized units."""
+        if self.blocked:
+            return
         aim = self.keymap["aim"]
         if not self.aim_active:
             self.aim_pos = [aim["cx"], aim["cy"]]
@@ -430,12 +442,16 @@ class KeyMapper:
             self.aim_active = False
 
     def set_fire(self, down: bool) -> None:
+        if down and self.blocked:
+            return
         f = self.keymap["fire"]
         if down != self.fire_held:
             self.fire_held = down
             self.send_input(INPUT_DOWN if down else INPUT_UP, PTR_FIRE, f["x"], f["y"])
 
     def set_ads(self, down: bool) -> None:
+        if down and self.blocked:
+            return
         a = self.keymap["ads"]
         if down != self.ads_held:
             self.ads_held = down
@@ -443,6 +459,8 @@ class KeyMapper:
 
     def set_stick(self, dx: float, dy: float) -> None:
         """Controller left stick (-1..1 each, dead zone already applied)."""
+        if self.blocked and (dx, dy) != (0.0, 0.0):
+            return
         if (dx, dy) == self.stick:
             return
         self.stick = (dx, dy)
@@ -453,11 +471,14 @@ class KeyMapper:
         cfg = self.keymap["keys"].get(name)
         if cfg is None:
             return False
-        if down and name not in self.held_keys:
-            ptr = self._pointer_for(name)
-            self.held_keys[name] = ptr
-            self.send_input(INPUT_DOWN, ptr, cfg["x"], cfg["y"])
-        elif not down and name in self.held_keys:
+        if down:
+            if self.blocked:
+                return True
+            if name not in self.held_keys:
+                ptr = self._pointer_for(name)
+                self.held_keys[name] = ptr
+                self.send_input(INPUT_DOWN, ptr, cfg["x"], cfg["y"])
+        elif name in self.held_keys:
             self.send_input(INPUT_UP, self.held_keys.pop(name), cfg["x"], cfg["y"])
         return True
 
@@ -570,14 +591,41 @@ class KeyMapper:
         screen: pygame.Surface,
         font: pygame.font.Font,
         video_rect: Tuple[int, int, int, int],
+        borderless: bool = False,
     ) -> None:
         vx, vy, vw, vh = video_rect
-        if vw <= 0 or vh <= 0 or not self.edit_mode:
+        if vw <= 0 or vh <= 0:
+            return
+        show_live_hints = self.enabled and self.show_hints and not borderless and not self.blocked
+        if not self.edit_mode and not show_live_hints:
             return
 
         def to_px(nx: float, ny: float) -> Tuple[int, int]:
             u, v = self.phone_to_view(nx, ny)
             return int(vx + u * vw), int(vy + v * vh)
+
+        if not self.edit_mode:
+            # Subtle BlueStacks-style HUD hints while playing so the player sees active BGMI bindings
+            def pill(pos: Tuple[int, int], text: str, active: bool) -> None:
+                fg = (15, 22, 30) if active else (225, 235, 245)
+                bg = (80, 235, 255, 215) if active else (18, 22, 30, 145)
+                ts = font.render(text, True, fg)
+                pad_x, pad_y = 6, 2
+                box = pygame.Surface((ts.get_width() + pad_x * 2, ts.get_height() + pad_y * 2), pygame.SRCALPHA)
+                pygame.draw.rect(box, bg, box.get_rect(), border_radius=5)
+                pygame.draw.rect(box, (110, 195, 255, 180), box.get_rect(), 1, border_radius=5)
+                box.blit(ts, (pad_x, pad_y))
+                screen.blit(box, box.get_rect(center=pos))
+
+            d = self.keymap["dpad"]
+            pill(to_px(d["cx"], d["cy"]), "WASD", self.dpad_active)
+            f_pt = self.keymap["fire"]
+            pill(to_px(f_pt["x"], f_pt["y"]), "LMB", self.fire_held)
+            a_pt = self.keymap["ads"]
+            pill(to_px(a_pt["x"], a_pt["y"]), "RMB", self.ads_held)
+            for kname, pt in self.keymap["keys"].items():
+                pill(to_px(pt["x"], pt["y"]), pt.get("label", kname.upper()), kname in self.held_keys)
+            return
 
         def badge(pos, text, color, radius, selected=False):
             pygame.draw.circle(screen, color, pos, radius, 4 if selected else 2)

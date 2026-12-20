@@ -33,6 +33,7 @@ import com.randheswayam.airmirror.R
 import com.randheswayam.airmirror.data.MirrorPreferences
 import com.randheswayam.airmirror.discovery.NsdDiscoveryManager
 import com.randheswayam.airmirror.input.AirMirrorAccessibilityService
+import com.randheswayam.airmirror.input.ShellInputClient
 import com.randheswayam.airmirror.model.ConnectionState
 import com.randheswayam.airmirror.model.DiscoveredPc
 import com.randheswayam.airmirror.model.MirrorConfig
@@ -309,6 +310,15 @@ class MirrorForegroundService : Service() {
                     wifiHostsSnapshot = wifiHosts.toList()
 
                     if (!encodersStarted) {
+                        val initialGuard = GameGuard.state.value
+                        privacyActive = initialGuard.isPrivate
+                        MirrorStateHolder.update {
+                            it.copy(
+                                privacyPaused = initialGuard.isPrivate,
+                                pausedAppLabel = if (initialGuard.isPrivate) initialGuard.foregroundLabel else null,
+                                pausedAppPackage = if (initialGuard.isPrivate) initialGuard.foregroundPackage else null,
+                            )
+                        }
                         startMediaPipeline(
                             targetHost = targetHost,
                             useUsb = useUsb,
@@ -361,6 +371,7 @@ class MirrorForegroundService : Service() {
                         it.copy(errorMessage = "Retrying: ${e.javaClass.simpleName}: ${e.message}")
                     }
                     closeControlSocket()
+                    ShellInputClient.close()
                     attempt++
                     // Retry fast: 0.3 s, 0.6 s, 1.2 s, then every 2 s.
                     val backoffMs = minOf(300L * (1L shl minOf(attempt - 1, 3)), 2_000L)
@@ -489,7 +500,7 @@ class MirrorForegroundService : Service() {
             height,
             densityDpi,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            encoder.inputSurface,
+            if (privacyActive) null else encoder.inputSurface,
             null,
             mainHandler,
         )
@@ -541,6 +552,7 @@ class MirrorForegroundService : Service() {
                     if (!isUsb && tick % 2 == 0 && isUsbTunnelReachable(controlPort)) {
                         Log.i(TAG, "USB cable detected, switching seamlessly to USB transport")
                         closeControlSocket()
+                        ShellInputClient.close()
                         break
                     }
                     // On USB, check every ~5 s that the PC is also reachable over Wi-Fi, so the
@@ -549,7 +561,13 @@ class MirrorForegroundService : Service() {
                         // Separate coroutine: a slow probe must never delay the pings.
                         serviceScope.launch {
                             val ready = isAnyWifiHostReachable(controlPort)
-                            MirrorStateHolder.update { it.copy(wifiBackupReady = ready) }
+                            MirrorStateHolder.update {
+                                if (it.state == ConnectionState.STREAMING && it.transport == "USB") {
+                                    it.copy(wifiBackupReady = ready)
+                                } else {
+                                    it
+                                }
+                            }
                         }
                     }
                 } catch (_: Exception) {
@@ -557,6 +575,7 @@ class MirrorForegroundService : Service() {
                     // now so the read loop fails immediately and we switch transport at once
                     // instead of waiting for the read timeout.
                     closeControlSocket()
+                    ShellInputClient.close()
                     break
                 }
                 delay(HEARTBEAT_INTERVAL_MS)
@@ -576,12 +595,22 @@ class MirrorForegroundService : Service() {
                         val evt = AirMirrorProtocol.parseInputEvent(payload)
                         // Never let the PC touch a non-game app (lifting a finger is still fine).
                         if (privacyActive && evt.action != AirMirrorProtocol.INPUT_ACTION_UP) continue
-                        AirMirrorAccessibilityService.instance?.dispatchTouch(
+                        // Prefer scrcpy-grade ShellInputServer (multi-touch MotionEvent, works in BGMI
+                        // without Accessibility); fall back to Accessibility gesture service.
+                        val handledByShell = ShellInputClient.dispatch(
                             action = evt.action,
                             pointerId = evt.pointerId,
                             normX = evt.normX,
                             normY = evt.normY,
                         )
+                        if (!handledByShell) {
+                            AirMirrorAccessibilityService.instance?.dispatchTouch(
+                                action = evt.action,
+                                pointerId = evt.pointerId,
+                                normX = evt.normX,
+                                normY = evt.normY,
+                            )
+                        }
                     }
                     AirMirrorProtocol.MSG_REMOTE_SETTINGS -> {
                         val remote = AirMirrorProtocol.parseRemoteSettings(payload)
@@ -596,6 +625,10 @@ class MirrorForegroundService : Service() {
                                 captureAudio = remote.audioEnabled,
                             ),
                         )
+                    }
+                    AirMirrorProtocol.MSG_SHELL_INPUT_TOKEN -> {
+                        // Secret for the PC-started touch server (see ShellInputServer).
+                        ShellInputClient.setToken(String(payload, Charsets.UTF_8))
                     }
                     AirMirrorProtocol.MSG_REQUEST_KEYFRAME -> {
                         // PC lost a frame: send an IDR now so the picture recovers instantly.
@@ -839,8 +872,9 @@ class MirrorForegroundService : Service() {
         Log.i(TAG, if (isPrivate) "Privacy: non-game app in front, pausing stream" else "Privacy: game in front, resuming")
         mainHandler.post {
             // Detaching the surface means the encoder gets no new pictures at all.
-            runCatching { virtualDisplay?.surface = if (isPrivate) null else videoEncoder?.inputSurface }
-            if (!isPrivate) videoEncoder?.requestKeyFrame()
+            val attach = !privacyActive
+            runCatching { virtualDisplay?.surface = if (attach) videoEncoder?.inputSurface else null }
+            if (attach) videoEncoder?.requestKeyFrame()
         }
         audioCaptureSender?.muted = isPrivate
         controlOut?.let { out ->
@@ -895,6 +929,7 @@ class MirrorForegroundService : Service() {
         } catch (_: Exception) {
         }
         closeControlSocket()
+        ShellInputClient.close()
         displayListener?.let { listener ->
             (getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).unregisterDisplayListener(listener)
         }
