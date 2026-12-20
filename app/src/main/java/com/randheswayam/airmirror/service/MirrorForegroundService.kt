@@ -593,7 +593,15 @@ class MirrorForegroundService : Service() {
                         MirrorStateHolder.update { it.copy(latencyMs = rtt) }
                     }
                     AirMirrorProtocol.MSG_INPUT_EVENT -> {
-                        val evt = AirMirrorProtocol.parseInputEvent(payload)
+                        val raw = AirMirrorProtocol.parseInputEvent(payload)
+                        val mapped = mapToScreen(raw.normX, raw.normY)
+                        // A new touch outside the picture of an upright app (the black sides) is ignored.
+                        if (mapped == null && raw.action != AirMirrorProtocol.INPUT_ACTION_UP &&
+                            raw.action != AirMirrorProtocol.INPUT_ACTION_MOVE) continue
+                        val evt = raw.copy(
+                            normX = mapped?.first ?: raw.normX.coerceIn(0f, 1f),
+                            normY = mapped?.second ?: raw.normY.coerceIn(0f, 1f),
+                        )
                         // Never let the PC touch a non-game app (lifting a finger is still fine).
                         if (privacyActive && evt.action != AirMirrorProtocol.INPUT_ACTION_UP) continue
                         // Prefer scrcpy-grade ShellInputServer (multi-touch MotionEvent, works in BGMI
@@ -717,8 +725,10 @@ class MirrorForegroundService : Service() {
                 val rot = dm.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: return
                 if (rot == lastDisplayRotation) return
                 lastDisplayRotation = rot
-                val cfg = activeConfig ?: return
-                serviceScope.launch { reconfigureVideoPipeline(cfg, forceRestart = false) }
+                // The capture is always landscape (see computeCaptureDimensions), so nothing is
+                // resized when the screen turns: Android fits the new orientation into the same
+                // picture. Resizing on rotation squashed the picture on some ROMs (vivo OriginOS).
+                Log.i(TAG, "Display rotation -> $rot (capture stays ${currentWidth}x$currentHeight)")
             }
         }
         displayListener = listener
@@ -836,7 +846,9 @@ class MirrorForegroundService : Service() {
 
         val longPx = maxOf(boundsW, boundsH)
         val shortPx = minOf(boundsW, boundsH)
-        val isLandscape = rotation == Surface.ROTATION_90 || rotation == Surface.ROTATION_270 || boundsW > boundsH
+        // Games are landscape, so the capture is always landscape. Upright screens appear centred
+        // with black sides, and PC touches are mapped back by mapToScreen().
+        val isLandscape = true
         val aspect = if (shortPx > 0) longPx.toDouble() / shortPx.toDouble() else 16.0 / 9.0
         // scrcpy-style dimension bounding: honor preset shortEdge up to 4K UHD (max 3840 long edge)
         // so 20:9 displays hit true 3840x1728 on 2160p instead of overflowing 4K hardware encoders.
@@ -852,6 +864,42 @@ class MirrorForegroundService : Service() {
         val alignedW = ((rawW + 8) / 16) * 16
         val alignedH = ((rawH + 8) / 16) * 16
         return Triple(alignedW.coerceAtLeast(320), alignedH.coerceAtLeast(320), dm.densityDpi)
+    }
+
+    /**
+     * PC touches arrive as positions in the (always landscape) captured picture. When the phone
+     * screen is upright, Android shows it centred in that picture with black sides, so convert
+     * to a position on the real screen. Returns null for a point in the black sides.
+     */
+    private fun mapToScreen(normX: Float, normY: Float): Pair<Float, Float>? {
+        val capW = currentWidth
+        val capH = currentHeight
+        if (capW <= 0 || capH <= 0) return normX to normY
+        val dm = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+        val display = dm.getDisplay(Display.DEFAULT_DISPLAY) ?: return normX to normY
+        val real = android.graphics.Point()
+        @Suppress("DEPRECATION")
+        display.getRealSize(real)
+        val rot = display.rotation
+        val longSide = maxOf(real.x, real.y).toFloat()
+        val shortSide = minOf(real.x, real.y).toFloat()
+        val screenW = if (rot == Surface.ROTATION_90 || rot == Surface.ROTATION_270) longSide else shortSide
+        val screenH = if (rot == Surface.ROTATION_90 || rot == Surface.ROTATION_270) shortSide else longSide
+        val capAspect = capW.toFloat() / capH
+        val screenAspect = screenW / screenH
+        return if (screenAspect < capAspect - 0.02f) {
+            // Upright screen: fills the picture's height, centred horizontally.
+            val contentW = screenAspect / capAspect
+            val x = (normX - (1f - contentW) / 2f) / contentW
+            if (x < 0f || x > 1f) null else x to normY
+        } else if (screenAspect > capAspect + 0.02f) {
+            // Wider than the picture: fills its width, centred vertically.
+            val contentH = capAspect / screenAspect
+            val y = (normY - (1f - contentH) / 2f) / contentH
+            if (y < 0f || y > 1f) null else normX to y
+        } else {
+            normX to normY
+        }
     }
 
     /** Watches the foreground app and pauses / resumes the stream for games-only privacy. */

@@ -79,6 +79,76 @@ PAIRED_FILE = CONFIG_DIR / "paired_devices.json"
 USB_TOKEN_KEY = "__usb_auto_token__"
 
 
+# ---------------------------------------------------------------------- logging
+# The receiver keeps its own log, plus the phone's GlobusMirror log over USB, in a "logs" folder
+# next to the program (or next to this script), however it was started.
+LOG_DIR = (Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).parent) / "logs"
+
+
+class _Tee:
+    """Copies everything printed to the log file (and to the console, if there is one)."""
+
+    def __init__(self, stream, path: Path) -> None:
+        self.stream = stream
+        self.file = open(path, "a", encoding="utf-8", buffering=1)
+
+    def write(self, data: str) -> int:
+        if self.stream is not None:
+            try:
+                self.stream.write(data)
+            except Exception:
+                pass
+        try:
+            self.file.write(data)
+        except Exception:
+            pass
+        return len(data)
+
+    def flush(self) -> None:
+        for f in (self.stream, self.file):
+            try:
+                if f is not None:
+                    f.flush()
+            except Exception:
+                pass
+
+
+def _start_file_logging() -> None:
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        path = LOG_DIR / "receiver.log"
+        if path.exists() and path.stat().st_size > 5_000_000:
+            path.unlink()
+        sys.stdout = _Tee(sys.stdout, path)
+        sys.stderr = _Tee(sys.stderr, path)
+        print(f"\n===== GlobusMirror receiver started {time.strftime('%Y-%m-%d %H:%M:%S')} =====")
+    except Exception:
+        pass
+
+
+_PHONE_LOGGERS: Dict[str, subprocess.Popen] = {}
+
+
+def _start_phone_log(adb: str, serial: str, creation_flags: int) -> None:
+    """Record the phone's GlobusMirror log while it is plugged in (logs/phone.log)."""
+    old = _PHONE_LOGGERS.get(serial)
+    if old is not None and old.poll() is None:
+        return
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        out = open(LOG_DIR / "phone.log", "a", encoding="utf-8", errors="replace")
+        out.write(f"\n===== phone {serial} {time.strftime('%Y-%m-%d %H:%M:%S')} =====\n")
+        out.flush()
+        _PHONE_LOGGERS[serial] = subprocess.Popen(
+            [adb, "-s", serial, "logcat", "-v", "time", "-T", "1",
+             "MirrorForegroundSvc:V", "AirMirrorA11y:V", "AudioCaptureSender:V", "VideoEncoder:V",
+             "AndroidRuntime:E", "*:S"],
+            stdout=out, stderr=subprocess.STDOUT, creationflags=creation_flags,
+        )
+    except Exception as exc:
+        print(f"[USB] Phone log unavailable: {exc}")
+
+
 def _is_usable_lan_ip(ip: str) -> bool:
     if not ip or ip.startswith("127.") or ip.startswith("169.254.") or ip == "0.0.0.0":
         return False
@@ -1057,6 +1127,7 @@ def usb_adb_watcher(state: ReceiverState, control_port: int, video_port: int) ->
                         creationflags=creation_flags,
                     )
                 if serial not in last_devices:
+                    _start_phone_log(adb, serial, creation_flags)
                     _start_shell_input_server(adb, serial, creation_flags, state.shell_token)
                     busy = state.connected_device is not None or (
                         not state.explicit_stop and time.monotonic() - state.last_disconnect_mono < 10.0
@@ -1274,6 +1345,7 @@ def main() -> None:
     parser.add_argument("--gpu", action="store_true", help="Enable experimental D3D11VA GPU video decoding")
     parser.add_argument("--borderless", action="store_true", help="Start in borderless mode for OBS Window Capture")
     args = parser.parse_args()
+    _start_file_logging()
     if args.gpu:
         _HWACCEL["on"] = True
 
@@ -1814,6 +1886,11 @@ def main() -> None:
     finally:
         state.running = False
         stop_mdns_advertiser(zc)
+        for proc in _PHONE_LOGGERS.values():
+            try:
+                proc.terminate()
+            except Exception:
+                pass
         pygame.quit()
 
 
