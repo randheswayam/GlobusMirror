@@ -74,4 +74,6 @@ data class StreamStats(
     val privacyPaused: Boolean = false,
     val pausedAppLabel: String? = null,
     val pausedAppPackage: String? = null,
+    /** Set when the PC sends touches (keyboard, mouse, controller) but the phone can't perform them. */
+    val inputProblem: String? = null,
 )

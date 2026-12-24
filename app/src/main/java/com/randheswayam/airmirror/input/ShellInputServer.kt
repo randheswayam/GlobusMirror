@@ -34,7 +34,7 @@ object ShellInputServer {
     const val HANDSHAKE_MAGIC = 0x474D5349
     private const val MAX_POINTERS = 16
     /** Exit when no authorised app has been connected for this long (no idle injector left behind). */
-    private const val IDLE_EXIT_MS = 30 * 60 * 1000L
+    private const val IDLE_EXIT_MS = 4 * 60 * 60 * 1000L
 
     @Volatile private var secret: ByteArray? = null
     @Volatile private var activeClients = 0

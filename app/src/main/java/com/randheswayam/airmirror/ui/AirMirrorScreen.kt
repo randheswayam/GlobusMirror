@@ -154,6 +154,7 @@ fun AirMirrorScreen(
             stats = stats,
             onStopMirroring = onStopMirroring,
             onAllowPausedApp = { pkg -> onSetGame(pkg, true) },
+            onOpenAccessibilitySettings = onOpenAccessibilitySettings,
         )
 
         GamesOnlyCard(
@@ -534,6 +535,7 @@ private fun StatusCard(
     stats: StreamStats,
     onStopMirroring: () -> Unit,
     onAllowPausedApp: (String) -> Unit,
+    onOpenAccessibilitySettings: () -> Unit,
 ) {
     val containerColor = when (stats.state) {
         ConnectionState.STREAMING ->
@@ -630,6 +632,14 @@ private fun StatusCard(
                 }
             }
 
+            stats.inputProblem?.let { problem ->
+                Text(
+                    text = problem,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Warn,
+                )
+                Button(onClick = onOpenAccessibilitySettings) { Text("Turn on PC controls") }
+            }
             stats.errorMessage?.let { err ->
                 Text(
                     text = err,

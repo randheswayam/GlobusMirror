@@ -282,6 +282,39 @@ class ShellTokenTest(unittest.TestCase):
         self.assertIn("ShellInputServer " + "a" * 32, cmds[0][-1])
 
 
+class WirelessAdbTest(unittest.TestCase):
+    def test_wireless_debugging_starts_touch_server_but_not_app(self):
+        st = recv.ReceiverState("111111", 1, 2)
+        started, provisioned = [], []
+        saved = (recv._start_shell_input_server, recv._provision_usb_device, recv._start_phone_log,
+                 recv.subprocess.run, recv.find_adb_executable)
+
+        class Res:
+            def __init__(self, out):
+                self.stdout = out
+
+        def fake_run(cmd, **kw):
+            if cmd[1:] == ["devices"]:
+                return Res("List of devices attached\n192.168.1.6:40001\tdevice\n")
+            return Res("")
+
+        try:
+            recv._start_shell_input_server = lambda adb, serial, flags, token: started.append((serial, token))
+            recv._provision_usb_device = lambda *a, **k: provisioned.append(a[1])
+            recv._start_phone_log = lambda *a, **k: None
+            recv.subprocess.run = fake_run
+            recv.find_adb_executable = lambda: "adb"
+            threading.Thread(target=recv.usb_adb_watcher, args=(st, 1, 2), daemon=True).start()
+            time.sleep(1.2)
+            self.assertEqual(started, [("192.168.1.6:40001", st.shell_token)])
+            self.assertEqual(provisioned, [])
+        finally:
+            st.running = False
+            time.sleep(0.9)
+            (recv._start_shell_input_server, recv._provision_usb_device, recv._start_phone_log,
+             recv.subprocess.run, recv.find_adb_executable) = saved
+
+
 class UsbReplugTest(unittest.TestCase):
     def test_replug_while_streaming_does_not_launch_app(self):
         st = recv.ReceiverState("111111", 1, 2)

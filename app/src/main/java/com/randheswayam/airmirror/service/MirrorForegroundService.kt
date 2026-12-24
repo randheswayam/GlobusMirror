@@ -613,12 +613,33 @@ class MirrorForegroundService : Service() {
                             normY = evt.normY,
                         )
                         if (!handledByShell) {
-                            AirMirrorAccessibilityService.instance?.dispatchTouch(
-                                action = evt.action,
-                                pointerId = evt.pointerId,
-                                normX = evt.normX,
-                                normY = evt.normY,
-                            )
+                            val a11y = AirMirrorAccessibilityService.instance
+                            if (a11y == null) {
+                                // Nothing can perform the touch: tell the player instead of
+                                // silently dropping keyboard / mouse / controller input.
+                                if (MirrorStateHolder.stats.value.inputProblem == null) {
+                                    Log.w(TAG, "PC input received but no touch method: Accessibility off and no USB touch server")
+                                    MirrorStateHolder.update {
+                                        it.copy(
+                                            inputProblem = "Your PC's keyboard, mouse or controller can't reach the game. " +
+                                                "Turn on GlobusMirror in Accessibility (vivo turns it off after every " +
+                                                "update), or plug in the USB cable once.",
+                                        )
+                                    }
+                                }
+                            } else {
+                                a11y.dispatchTouch(
+                                    action = evt.action,
+                                    pointerId = evt.pointerId,
+                                    normX = evt.normX,
+                                    normY = evt.normY,
+                                )
+                                if (MirrorStateHolder.stats.value.inputProblem != null) {
+                                    MirrorStateHolder.update { it.copy(inputProblem = null) }
+                                }
+                            }
+                        } else if (MirrorStateHolder.stats.value.inputProblem != null) {
+                            MirrorStateHolder.update { it.copy(inputProblem = null) }
                         }
                     }
                     AirMirrorProtocol.MSG_REMOTE_SETTINGS -> {

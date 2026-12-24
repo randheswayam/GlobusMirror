@@ -344,13 +344,29 @@ class ReceiverState:
         if sock is None:
             return
         if self.privacy and action != 2:  # never touch a non-game app; lifting a finger is fine
+            self._count_input(blocked=True)
             return
+        self._count_input(blocked=False)
         payload = struct.pack(">BBff", action & 0xFF, pointer_id & 0xFF, norm_x, norm_y)
         try:
             with self.control_send_lock:
                 write_tcp_message(sock, MSG_INPUT_EVENT, payload)
         except OSError:
             pass
+
+    def _count_input(self, blocked: bool) -> None:
+        """Logs, at most every 5 s, how many touches went to the phone (for troubleshooting)."""
+        if blocked:
+            self._inputs_blocked = getattr(self, "_inputs_blocked", 0) + 1
+        else:
+            self._inputs_sent = getattr(self, "_inputs_sent", 0) + 1
+        now = time.monotonic()
+        if now - getattr(self, "_inputs_logged", 0.0) >= 5.0:
+            self._inputs_logged = now
+            print(f"[Input] {getattr(self, '_inputs_sent', 0)} touches sent to the phone, "
+                  f"{getattr(self, '_inputs_blocked', 0)} held back (privacy) in the last few seconds")
+            self._inputs_sent = 0
+            self._inputs_blocked = 0
 
     def send_remote_settings(
         self, res_idx: int, fps: int, bitrate_mbps: int, audio_enabled: Optional[bool] = None
@@ -1090,6 +1106,7 @@ def usb_adb_watcher(state: ReceiverState, control_port: int, video_port: int) ->
     state.adb_path = adb
     usb_token = get_or_create_usb_token()
     last_devices: set = set()
+    last_wireless: set = set()
     creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
     while state.running:
@@ -1102,13 +1119,20 @@ def usb_adb_watcher(state: ReceiverState, control_port: int, video_port: int) ->
                 creationflags=creation_flags,
             )
             current = set()
+            wireless = set()
             for line in res.stdout.splitlines()[1:]:
                 parts = line.strip().split()
                 if len(parts) >= 2 and parts[1] == "device":
                     serial = parts[0]
                     if "._adb" in serial or ":" in serial:
+                        wireless.add(serial)  # wireless debugging: no adb reverse, but touch server works
                         continue
                     current.add(serial)
+            for serial in wireless - last_wireless:
+                print(f"[ADB] Wireless debugging device {serial}: starting the touch server for keymapping")
+                _start_phone_log(adb, serial, creation_flags)
+                _start_shell_input_server(adb, serial, creation_flags, state.shell_token)
+            last_wireless = wireless
 
             for serial in current:
                 listed = subprocess.run(
