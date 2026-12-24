@@ -308,6 +308,7 @@ class ReceiverState:
         self.transport: str = ""  # "USB" or "Wi-Fi" while connected
         self.adb_path: Optional[str] = None
         self.usb_devices: int = 0
+        self.usb_status: str = ""  # why a plugged-in phone can't be used yet (shown on screen)
         # Secret for the phone-side ShellInputServer. Only the paired GlobusMirror app receives it
         # (over this authenticated control connection), so no other phone app can inject touches.
         self.shell_token: str = secrets.token_hex(16)
@@ -1097,6 +1098,23 @@ def _provision_usb_device(
         print(f"[USB] Auto-launch warning: {exc}")
 
 
+USB_STATE_HELP = {
+    "unauthorized": "waiting for permission. Unlock the phone and tap ALLOW on 'Allow USB debugging?' "
+                    "(tick 'Always allow from this computer'). No pop-up? Developer options -> Revoke USB "
+                    "debugging authorisations, then replug.",
+    "offline": "adb sees the phone but it is offline. Unplug and plug the cable back in; if it stays "
+               "offline, turn USB debugging off and on.",
+    "no": "Windows has no permission for this phone. Reinstall the phone's USB driver or try another port.",
+    "authorizing": "the phone is being authorised, wait a moment...",
+    "recovery": "the phone is in recovery mode.",
+    "sideload": "the phone is in sideload mode.",
+}
+USB_NO_PHONE_HELP = (
+    "Check: a data cable (not charge-only), Developer options -> USB debugging ON, and on vivo also "
+    "'USB debugging (Security settings)'. In the phone's USB notification choose 'File transfer'."
+)
+
+
 def usb_adb_watcher(state: ReceiverState, control_port: int, video_port: int) -> None:
     adb = find_adb_executable()
     if not adb:
@@ -1108,6 +1126,10 @@ def usb_adb_watcher(state: ReceiverState, control_port: int, video_port: int) ->
     last_devices: set = set()
     last_wireless: set = set()
     creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    last_states: Dict[str, str] = {}
+    started_at = time.monotonic()
+    told_no_phone = False
+    last_error = ""
 
     while state.running:
         try:
@@ -1115,11 +1137,32 @@ def usb_adb_watcher(state: ReceiverState, control_port: int, video_port: int) ->
                 [adb, "devices"],
                 capture_output=True,
                 text=True,
-                timeout=3,
+                timeout=6,
                 creationflags=creation_flags,
             )
             current = set()
             wireless = set()
+            states: Dict[str, str] = {}
+            for line in res.stdout.splitlines()[1:]:
+                parts = line.strip().split()
+                if len(parts) >= 2:
+                    states[parts[0]] = parts[1]
+            # Explain every phone that adb sees but can't use yet (it used to be ignored silently).
+            for serial, st_name in states.items():
+                if last_states.get(serial) != st_name and st_name != "device":
+                    msg = USB_STATE_HELP.get(st_name, f"adb reports '{st_name}'. Unplug and plug the cable back in.")
+                    print(f"[USB] Phone {serial}: {msg}")
+                    state.usb_status = msg
+            for serial in set(last_states) - set(states):
+                print(f"[USB] {serial} is no longer listed by adb")
+            last_states = states
+            if not states and not told_no_phone and time.monotonic() - started_at > 10:
+                told_no_phone = True
+                state.usb_status = USB_NO_PHONE_HELP
+                print(f"[USB] No phone found over USB yet. {USB_NO_PHONE_HELP}")
+            if states:
+                told_no_phone = False
+            last_error = ""
             for line in res.stdout.splitlines()[1:]:
                 parts = line.strip().split()
                 if len(parts) >= 2 and parts[1] == "device":
@@ -1168,8 +1211,14 @@ def usb_adb_watcher(state: ReceiverState, control_port: int, video_port: int) ->
                 print(f"[USB] Cable unplugged: {serial} (stream continues over Wi-Fi if available)")
             last_devices = current
             state.usb_devices = len(current)
-        except Exception:
-            pass
+            if current:
+                state.usb_status = ""
+        except Exception as exc:
+            err = f"{type(exc).__name__}: {exc}"
+            if err != last_error:
+                last_error = err
+                print(f"[USB] adb did not answer ({err}). If Android Studio is open, its adb may be busy; "
+                      f"close Android Studio's device tools or run 'adb kill-server'.")
         time.sleep(0.8)
 
 
@@ -1306,6 +1355,8 @@ def draw_ready_screen(screen, fonts, state: "ReceiverState", lan_ips, port: int,
         rows.append(("USB", "adb not found: put platform-tools next to GlobusMirror.exe", WARN))
     elif state.usb_devices:
         rows.append(("USB", "Phone detected: connecting automatically", OK_GREEN))
+    elif state.usb_status:
+        rows.append(("USB", state.usb_status, WARN))
     else:
         rows.append(("USB", "Plug in your phone (USB debugging on) for the lowest latency", MUTED))
     if lan_ips:

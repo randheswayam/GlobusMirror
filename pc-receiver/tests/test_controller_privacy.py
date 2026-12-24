@@ -25,6 +25,8 @@ import controller as ctl  # noqa: E402
 import keymapper as km  # noqa: E402
 
 pygame.init()
+recv.LOG_DIR = Path(_home) / "logs"  # never write test output into the real receiver logs
+recv._start_phone_log = lambda *a, **k: None  # tests must not start real adb logcat processes
 
 
 class Recorder:
@@ -280,6 +282,28 @@ class ShellTokenTest(unittest.TestCase):
             recv.subprocess.Popen = orig
         self.assertEqual(len(cmds), 1)
         self.assertIn("ShellInputServer " + "a" * 32, cmds[0][-1])
+
+
+class UsbStateHelpTest(unittest.TestCase):
+    def test_unauthorized_phone_is_explained(self):
+        st = recv.ReceiverState("111111", 1, 2)
+        saved = (recv.subprocess.run, recv.find_adb_executable)
+
+        class Res:
+            def __init__(self, out):
+                self.stdout = out
+
+        try:
+            recv.subprocess.run = lambda cmd, **kw: Res("List of devices attached\n10BG3X1CXJ003YN\tunauthorized\n")
+            recv.find_adb_executable = lambda: "adb"
+            threading.Thread(target=recv.usb_adb_watcher, args=(st, 1, 2), daemon=True).start()
+            time.sleep(1.0)
+            self.assertIn("Allow USB debugging", st.usb_status)
+            self.assertEqual(st.usb_devices, 0)
+        finally:
+            st.running = False
+            time.sleep(0.9)
+            recv.subprocess.run, recv.find_adb_executable = saved
 
 
 class WirelessAdbTest(unittest.TestCase):
